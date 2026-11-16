@@ -17,7 +17,8 @@ import {
   GraduationCap,
   ArrowRightLeft,
   UserMinus,
-  Heart
+  Heart,
+  UserCheck
 } from 'lucide-react';
 import {
   BarChart,
@@ -31,9 +32,35 @@ import {
   Pie,
   Cell,
 } from 'recharts';
-import { format, subMonths, startOfMonth, endOfMonth, isWithinInterval, parseISO } from 'date-fns';
+import { format, subMonths, isValid, parseISO } from 'date-fns';
 import { Patient, Visit, CounselingTrack } from '@/src/types';
 import { cn, getPatientVlStatus, calculateVlMetrics } from '@/src/utils';
+
+const getVisitMonthKey = (dateStr?: string): string | null => {
+  if (!dateStr || typeof dateStr !== 'string') return null;
+  const trimmed = dateStr.trim();
+  const isoPrefixMatch = trimmed.match(/^(\d{4}-\d{2})(?:-\d{2}|$)/);
+  if (isoPrefixMatch) {
+    return isoPrefixMatch[1];
+  }
+  const parsed = parseISO(trimmed);
+  if (isValid(parsed)) {
+    return format(parsed, 'yyyy-MM');
+  }
+  const fallback = new Date(trimmed);
+  if (isValid(fallback)) {
+    return format(fallback, 'yyyy-MM');
+  }
+  return null;
+};
+
+const getVisitTimestamp = (dateStr?: string): number => {
+  if (!dateStr || typeof dateStr !== 'string') return 0;
+  const parsed = parseISO(dateStr.trim());
+  if (isValid(parsed)) return parsed.getTime();
+  const fallback = new Date(dateStr.trim());
+  return isValid(fallback) ? fallback.getTime() : 0;
+};
 
 const COLORS = ['#10b981', '#ef4444', '#f59e0b', '#4f46e5', '#8b5cf6'];
 
@@ -50,6 +77,7 @@ export function Dashboard({ patients, appointments, visits, tracks = [], onNavig
   const [listModalOpen, setListModalOpen] = useState(false);
   const [listModalTitle, setListModalTitle] = useState('');
   const [listModalPatients, setListModalPatients] = useState<Patient[]>([]);
+  const [visitRange, setVisitRange] = useState<'6m' | '12m'>('6m');
 
   const openPatientList = (title: string, filteredPatients: Patient[]) => {
     setListModalTitle(title);
@@ -92,17 +120,22 @@ export function Dashboard({ patients, appointments, visits, tracks = [], onNavig
   const vlMetrics = calculateVlMetrics(activePatientsList);
   const pendingVlPatients = activePatientsList.filter(p => getPatientVlStatus(p) === 'Pending');
 
-  // Calculate monthly visits for the last 6 months
-  const monthlyVisitsData = Array.from({ length: 6 }, (_, i) => {
-    const monthDate = subMonths(new Date(), 5 - i);
-    const monthName = format(monthDate, 'MMM');
-    const monthStart = startOfMonth(monthDate);
-    const monthEnd = endOfMonth(monthDate);
+  // Filter visits strictly by the visit `date` field (not database `createdAt`)
+  const now = new Date();
+  const currentMonthKey = format(now, 'yyyy-MM');
+  const currentMonthVisits = visits.filter(v => getVisitMonthKey(v.date) === currentMonthKey);
+  const currentMonthVisitedIds = new Set(currentMonthVisits.map(v => v.patientId));
+  const currentMonthVisitedPatients = patients.filter(p => p.id && currentMonthVisitedIds.has(p.id));
 
-    const count = visits.filter(v => {
-      const visitDate = parseISO(v.date);
-      return isWithinInterval(visitDate, { start: monthStart, end: monthEnd });
-    }).length;
+  // Calculate monthly visits strictly by visit `date` field so returning missed-appointment visits
+  // are attributed to the month in which the visit actually occurred
+  const monthsToShow = visitRange === '12m' ? 12 : 6;
+  const monthlyVisitsData = Array.from({ length: monthsToShow }, (_, i) => {
+    const monthDate = subMonths(now, monthsToShow - 1 - i);
+    const monthName = format(monthDate, 'MMM');
+    const monthKey = format(monthDate, 'yyyy-MM');
+
+    const count = visits.filter(v => getVisitMonthKey(v.date) === monthKey).length;
 
     return { name: monthName, visits: count };
   });
@@ -189,6 +222,16 @@ export function Dashboard({ patients, appointments, visits, tracks = [], onNavig
       clickable: true
     },
     {
+      label: 'Total Visits',
+      value: currentMonthVisits.length.toString(),
+      icon: UserCheck,
+      color: 'text-teal-600 dark:text-teal-400',
+      bg: 'bg-teal-50 dark:bg-teal-900/20',
+      trend: `${format(now, 'MMM yyyy')} (${currentMonthVisitedPatients.length} clients)`,
+      clickable: true,
+      onClick: () => openPatientList(`Clients Visited in ${format(now, 'MMMM yyyy')}`, currentMonthVisitedPatients)
+    },
+    {
       label: 'Upcoming Visits',
       value: upcomingVisits.toString(),
       icon: Calendar,
@@ -232,7 +275,7 @@ export function Dashboard({ patients, appointments, visits, tracks = [], onNavig
   ];
 
   const recentVisits = [...visits]
-    .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
+    .sort((a, b) => getVisitTimestamp(b.date) - getVisitTimestamp(a.date))
     .slice(0, 4);
 
   return (
@@ -284,9 +327,13 @@ export function Dashboard({ patients, appointments, visits, tracks = [], onNavig
         <Card>
           <div className="mb-6 flex items-center justify-between">
             <h3 className="font-semibold text-slate-900 dark:text-white">Monthly Visits</h3>
-            <select className="rounded-lg border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 text-xs font-medium text-slate-600 dark:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500">
-              <option>Last 6 months</option>
-              <option>Last year</option>
+            <select
+              value={visitRange}
+              onChange={(e) => setVisitRange(e.target.value as '6m' | '12m')}
+              className="rounded-lg border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 text-xs font-medium text-slate-600 dark:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            >
+              <option value="6m">Last 6 months</option>
+              <option value="12m">Last year</option>
             </select>
           </div>
           <div className="h-[300px] w-full">
@@ -500,6 +547,9 @@ export function Dashboard({ patients, appointments, visits, tracks = [], onNavig
             {recentVisits.length > 0 ? (
               recentVisits.map((visit) => {
                 const patient = patients.find(p => p.id === visit.patientId);
+                const parsedDate = visit.date ? parseISO(visit.date) : null;
+                const displayFullDate = parsedDate && isValid(parsedDate) ? format(parsedDate, 'MMM d, yyyy') : (visit.date || 'N/A');
+                const displayShortDate = parsedDate && isValid(parsedDate) ? format(parsedDate, 'MMM d') : (visit.date || 'N/A');
                 return (
                   <div key={visit.id} className="flex items-start gap-4">
                     <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-slate-50 dark:bg-slate-800">
@@ -509,9 +559,9 @@ export function Dashboard({ patients, appointments, visits, tracks = [], onNavig
                       <p className="text-sm font-medium text-slate-900 dark:text-white">
                         Visit recorded for patient <span className="text-indigo-600 dark:text-indigo-400">{patient ? `${patient.firstName} ${patient.lastName}` : 'Unknown'}</span>
                       </p>
-                      <p className="text-xs text-slate-500 dark:text-slate-400">{visit.type} • {format(parseISO(visit.date), 'MMM d, yyyy')}</p>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">{visit.type} • {displayFullDate}</p>
                     </div>
-                    <span className="text-xs text-slate-400 dark:text-slate-500">{format(parseISO(visit.date), 'MMM d')}</span>
+                    <span className="text-xs text-slate-400 dark:text-slate-500">{displayShortDate}</span>
                   </div>
                 );
               })
