@@ -2,7 +2,6 @@ import React, { createContext, useContext, useEffect, useState, useCallback } fr
 import {
   onAuthStateChanged,
   signInWithPopup,
-  signInWithRedirect,
   getRedirectResult,
   GoogleAuthProvider,
   signOut,
@@ -135,27 +134,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     let isMounted = true;
-    let redirectResolved = false;
-    let authStateResolved = false;
 
-    const finishLoadingIfReady = () => {
-      if (isMounted && redirectResolved && authStateResolved) {
-        setLoading(false);
-      }
-    };
-
-    // Resolve any pending Google signInWithRedirect result on mount
-    getRedirectResult(auth)
-      .catch((error) => {
-        console.error('Google redirect auth failed:', error);
-        if (isMounted) {
-          setAuthRedirectError(formatFirebaseAuthError(error));
-        }
-      })
-      .finally(() => {
-        redirectResolved = true;
-        finishLoadingIfReady();
-      });
+    // Non-blocking cleanup in case an older redirect result exists
+    getRedirectResult(auth).catch((error) => {
+      console.warn('Redirect result check warning:', error);
+    });
 
     const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
       if (!isMounted) return;
@@ -241,8 +224,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setIsAdmin(false);
       }
 
-      authStateResolved = true;
-      finishLoadingIfReady();
+      if (isMounted) {
+        setLoading(false);
+      }
     });
 
     return () => {
@@ -265,16 +249,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
       provider.setCustomParameters(customParams);
 
-      // Use full-page Google redirect when running top-level (desktop & mobile browsers).
-      // Inside embedded preview iframes, accounts.google.com blocks iframe navigation,
-      // so we safely fall back to popup there.
-      const isTopLevelWindow = window.self === window.top;
-      if (isTopLevelWindow) {
-        await signInWithRedirect(auth, provider);
-        return;
-      } else {
-        await signInWithPopup(auth, provider);
-      }
+      // Use signInWithPopup across desktop & mobile so authentication completes
+      // reliably without cross-domain third-party storage partitioning loops.
+      await signInWithPopup(auth, provider);
     } catch (error: any) {
       console.error('Google Auth login failed:', error);
       throw new Error(formatFirebaseAuthError(error));

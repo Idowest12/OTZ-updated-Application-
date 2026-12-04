@@ -325,7 +325,7 @@ export function AuthScreen() {
                         </p>
                         {recentAccounts.length === 0 && (
                           <p className="text-xs text-[#9aa0a6] mt-0.5">
-                            Choose your Google account on the full sign-in page
+                            Sign in with your Google account to access the dashboard
                           </p>
                         )}
                       </div>
