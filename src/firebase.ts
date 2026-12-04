@@ -1,11 +1,10 @@
 /// <reference types="vite/client" />
 
 import { initializeApp, getApps, getApp } from 'firebase/app';
-import { 
-  initializeFirestore, 
-  getFirestore, 
-  persistentLocalCache, 
-  persistentMultipleTabManager 
+import {
+  initializeFirestore,
+  getFirestore,
+  memoryLocalCache,
 } from 'firebase/firestore';
 import { getAuth, GoogleAuthProvider } from 'firebase/auth';
 
@@ -23,15 +22,14 @@ const databaseId = import.meta.env.VITE_FIREBASE_DATABASE_ID || "ai-studio-281f1
 // Initialize Firebase App
 const app = !getApps().length ? initializeApp(firebaseConfig) : getApp();
 
-// Initialize Firestore with auto-detected long-polling and multi-tab persistent cache.
-// experimentalAutoDetectLongPolling uses fast streaming when available and falls back cleanly in restricted networks/iframes.
+// Initialize Firestore with in-memory local cache and auto-detected long-polling.
+// Avoids Firebase 12.x multi-tab IndexedDB target-cleanup assertion crashes (ID: b815)
+// while keeping multiple open browser tabs completely independent and responsive.
 let dbInstance;
 try {
   dbInstance = initializeFirestore(app, {
     experimentalAutoDetectLongPolling: true,
-    localCache: persistentLocalCache({
-      tabManager: persistentMultipleTabManager()
-    })
+    localCache: memoryLocalCache(),
   }, databaseId);
 } catch {
   dbInstance = getFirestore(app, databaseId);

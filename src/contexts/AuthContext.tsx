@@ -293,6 +293,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const logout = async () => {
     try {
+      // Clear React user state first so mounted components unsubscribe all Firestore
+      // onSnapshot listeners before signOut revokes the auth token.
+      setUser(null);
+      setIsAdmin(false);
+      await new Promise((resolve) => setTimeout(resolve, 50));
       await signOut(auth);
     } catch (error) {
       console.error('Google Auth logout failed:', error);

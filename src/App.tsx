@@ -98,36 +98,45 @@ export default function App() {
   }, [activeSelectedPatient, selectedPatient]);
 
   useEffect(() => {
-    if (user) {
-      // Immediate direct fetch so state is populated instantly
-      getPatients().then((data) => {
-        if (data && data.length > 0) setPatients(data);
-      }).catch(() => {});
-      getAllVisits().then((data) => {
-        if (data && data.length > 0) setVisits(data);
-      }).catch(() => {});
-
-      const unsubscribePatients = subscribeToPatients((data) => {
-        setPatients(data as Patient[]);
-      });
-      const unsubscribeAppointments = subscribeToAppointments((data) => {
-        setAppointments(data);
-      });
-      const unsubscribeVisits = subscribeToAllVisits((data) => {
-        setVisits(data as Visit[]);
-      });
-      const unsubscribeCounseling = subscribeToCounselingTracks((data) => {
-        setCounselingTracks(data as CounselingTrack[]);
-      });
-
-      return () => {
-        unsubscribePatients();
-        unsubscribeAppointments();
-        unsubscribeVisits();
-        unsubscribeCounseling();
-      };
+    if (!user?.uid) {
+      setPatients([]);
+      setAppointments([]);
+      setVisits([]);
+      setCounselingTracks([]);
+      return;
     }
-  }, [user]);
+
+    let isActive = true;
+
+    // Immediate direct fetch so state is populated instantly
+    getPatients().then((data) => {
+      if (isActive && data && data.length > 0) setPatients(data);
+    }).catch(() => {});
+    getAllVisits().then((data) => {
+      if (isActive && data && data.length > 0) setVisits(data);
+    }).catch(() => {});
+
+    const unsubscribePatients = subscribeToPatients((data) => {
+      if (isActive) setPatients(data as Patient[]);
+    });
+    const unsubscribeAppointments = subscribeToAppointments((data) => {
+      if (isActive) setAppointments(data);
+    });
+    const unsubscribeVisits = subscribeToAllVisits((data) => {
+      if (isActive) setVisits(data as Visit[]);
+    });
+    const unsubscribeCounseling = subscribeToCounselingTracks((data) => {
+      if (isActive) setCounselingTracks(data as CounselingTrack[]);
+    });
+
+    return () => {
+      isActive = false;
+      unsubscribePatients();
+      unsubscribeAppointments();
+      unsubscribeVisits();
+      unsubscribeCounseling();
+    };
+  }, [user?.uid]);
 
   // Synchronize browser history and handle browser back / forward navigation
   useEffect(() => {
