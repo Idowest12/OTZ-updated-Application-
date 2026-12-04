@@ -45,7 +45,10 @@ interface FirestoreErrorInfo {
   }
 }
 
-function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null) {
+function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null): never {
+  if (error instanceof Error && (error.message.startsWith('SESSION_EXPIRED:') || error.message.startsWith('WRITE_TIMEOUT:'))) {
+    throw error;
+  }
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
@@ -66,6 +69,86 @@ function handleFirestoreError(error: unknown, operationType: OperationType, path
   }
   console.error('Firestore Error: ', JSON.stringify(errInfo));
   throw new Error(JSON.stringify(errInfo));
+}
+
+async function ensureFreshAuthSession(): Promise<void> {
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    throw new Error('SESSION_EXPIRED: Your sign-in session has expired. Please sign in again to save changes.');
+  }
+  try {
+    await withTimeout(
+      currentUser.getIdToken(false),
+      10000,
+      'Refreshing authentication session'
+    );
+  } catch (err: any) {
+    const code = err?.code || '';
+    if (code === 'auth/user-token-expired' || code === 'auth/invalid-user-token' || code === 'auth/user-disabled') {
+      throw new Error('SESSION_EXPIRED: Your sign-in session has expired. Please sign in again to save changes.');
+    }
+    // If offline/slow token check, still attempt Firestore write so local cache or active token can proceed
+    console.warn('Auth token pre-check warning:', err);
+  }
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, actionLabel: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(
+        new Error(
+          `WRITE_TIMEOUT: ${actionLabel} took too long to respond. Please check your internet connection and try again.`
+        )
+      );
+    }, timeoutMs);
+
+    promise
+      .then((value) => {
+        clearTimeout(timer);
+        resolve(value);
+      })
+      .catch((err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+  });
+}
+
+export function extractReadableFirestoreError(error: unknown, fallback = 'Save failed. Please try again.'): string {
+  if (!error) return fallback;
+  let rawMessage = error instanceof Error ? error.message : String(error);
+
+  if (rawMessage.startsWith('SESSION_EXPIRED:')) {
+    return rawMessage.replace('SESSION_EXPIRED:', '').trim();
+  }
+  if (rawMessage.startsWith('WRITE_TIMEOUT:')) {
+    return rawMessage.replace('WRITE_TIMEOUT:', '').trim();
+  }
+
+  try {
+    const parsed = JSON.parse(rawMessage);
+    if (parsed && typeof parsed.error === 'string') {
+      rawMessage = parsed.error;
+    }
+  } catch {
+    // Raw string is not JSON
+  }
+
+  const lower = rawMessage.toLowerCase();
+  if (lower.includes('permission-denied') || lower.includes('missing or insufficient permissions')) {
+    return 'Permission denied: your account does not have write access or your session expired. Try signing out and back in.';
+  }
+  if (lower.includes('unauthenticated')) {
+    return 'Your sign-in session expired. Please sign in again to save changes.';
+  }
+  if (lower.includes('unavailable') || lower.includes('network') || lower.includes('offline')) {
+    return 'Unable to reach the database server. Please check your internet connection and try again.';
+  }
+  if (lower.includes('deadline-exceeded') || lower.includes('timed out')) {
+    return 'The request timed out while contacting the database. Please check your connection and try again.';
+  }
+
+  return rawMessage || fallback;
 }
 
 // Activity & Audit Logging Helpers
@@ -162,70 +245,84 @@ export async function cleanupOldLogs(days: number = 30) {
 export async function updatePatientVL(patientId: string, vlResult: number, vlDate: string) {
   const path = 'patients';
   try {
+    await ensureFreshAuthSession();
+
     const patientRef = doc(db, path, patientId);
-    const patientSnap = await getDoc(patientRef);
+    const visitsQuery = query(
+      collection(db, 'visits'),
+      where('patientId', '==', patientId)
+    );
+    const tracksQuery =
+      vlResult >= 50
+        ? query(
+            collection(db, 'counseling_tracks'),
+            where('patientId', '==', patientId),
+            where('completed', '==', false)
+          )
+        : null;
+
+    // Fetch required documents in parallel instead of sequential round-trips
+    const [patientSnap, visitsSnapshot, tracksSnapshot] = await withTimeout(
+      Promise.all([
+        getDoc(patientRef),
+        getDocs(visitsQuery).catch((err) => {
+          console.warn('Could not read visits during VL update:', err);
+          return null;
+        }),
+        tracksQuery
+          ? getDocs(tracksQuery).catch((err) => {
+              console.warn('Could not read counseling tracks during VL update:', err);
+              return null;
+            })
+          : Promise.resolve(null),
+      ]),
+      15000,
+      'Loading patient record for Viral Load save'
+    );
+
     const patientData = patientSnap.data();
-    
     const vlSuppressed = vlResult < 50;
-    
-    await updateDoc(patientRef, {
+    const nowTs = Timestamp.now();
+
+    // Combine patient, visit, and counseling track updates into one atomic batch
+    const batch = writeBatch(db);
+
+    batch.update(patientRef, {
       lastVlResult: vlResult,
       viralLoadResult: vlResult,
       lastVlDate: vlDate,
       vlSuppressed: vlSuppressed,
-      updatedAt: Timestamp.now()
+      updatedAt: nowTs,
     });
-    
-    await logActivity(
-      'Viral Load Updated',
-      `Updated VL for patient ID: ${patientId} to ${vlResult} copies/mL`,
-      'Patient'
-    );
 
-    // Save/update in visits collection so Clinical History reflects this test
-    try {
-      const visitsQuery = query(
-        collection(db, 'visits'),
-        where('patientId', '==', patientId)
-      );
-      const visitsSnapshot = await getDocs(visitsQuery);
-      
-      const existingVisit = visitsSnapshot.docs.find(d => {
+    if (visitsSnapshot) {
+      const existingVisit = visitsSnapshot.docs.find((d) => {
         const v = d.data();
         return v.date === vlDate || v.vlResult === undefined || v.vlResult === null;
       });
 
       if (existingVisit) {
-        await updateDoc(existingVisit.ref, {
+        batch.update(existingVisit.ref, {
           vlResult: vlResult,
-          updatedAt: Timestamp.now()
+          updatedAt: nowTs,
         });
       } else {
         const newVisitRef = doc(collection(db, 'visits'));
-        await setDoc(newVisitRef, {
+        batch.set(newVisitRef, {
           patientId,
           date: vlDate,
           type: 'Drug Pickup & VL Test',
           vlResult: vlResult,
           notes: `Viral Load Result: ${vlResult} c/mL (Entered from Pending VL Entry)`,
-          createdAt: Timestamp.now()
+          createdAt: nowTs,
         });
       }
-    } catch (visitErr) {
-      console.warn('Could not update visits collection:', visitErr);
     }
 
-    // If viral load is unsuppressed, enroll in counseling track if not already in one
-    if (vlResult >= 50 && patientData) {
-      const tracksQuery = query(
-        collection(db, 'counseling_tracks'), 
-        where('patientId', '==', patientId),
-        where('completed', '==', false)
-      );
-      const tracksSnapshot = await getDocs(tracksQuery);
-      
+    if (vlResult >= 50 && patientData && tracksSnapshot) {
       if (tracksSnapshot.empty) {
-        await addCounselingTrack({
+        const newTrackRef = doc(collection(db, 'counseling_tracks'));
+        batch.set(newTrackRef, {
           patientId,
           patientName: `${patientData.firstName} ${patientData.lastName}`,
           clinicNumber: patientData.clinicNumber,
@@ -236,14 +333,24 @@ export async function updatePatientVL(patientId: string, vlResult: number, vlDat
           session3: { status: 'Pending' },
           completed: false,
           nextCounselingDate: null,
+          createdAt: nowTs,
         });
       } else {
-        const trackId = tracksSnapshot.docs[0].id;
-        await updateCounselingTrack(trackId, {
+        batch.update(tracksSnapshot.docs[0].ref, {
           vlResult: vlResult,
+          updatedAt: nowTs,
         });
       }
     }
+
+    await withTimeout(batch.commit(), 20000, 'Saving Viral Load result');
+
+    // Non-blocking activity log so logging never slows down or fails the save
+    void logActivity(
+      'Viral Load Updated',
+      `Updated VL for patient ID: ${patientId} to ${vlResult} copies/mL`,
+      'Patient'
+    );
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -620,55 +727,98 @@ export async function getPatientVisits(patientId: string): Promise<Visit[]> {
 export async function addVisit(patientId: string, visit: any, idempotencyKey?: string) {
   const path = 'visits';
   try {
-    // Idempotency guard: prevent duplicate visit creations from rapid double-clicks
-    try {
-      const q = query(collection(db, path), where('patientId', '==', patientId));
-      const existingSnap = await getDocs(q);
-      const now = Date.now();
-      const duplicate = existingSnap.docs.find(d => {
-        const data = d.data();
-        const sameDate = data.date === visit.date;
-        const sameType = data.type === visit.type;
-        const createdAtMs = data.createdAt?.toMillis ? data.createdAt.toMillis() : null;
-        const isRecent = createdAtMs ? (now - createdAtMs < 15000) : false;
-        const sameKey = Boolean(idempotencyKey && data.idempotencyKey === idempotencyKey);
-        return (sameDate && sameType && isRecent) || sameKey;
-      });
+    await ensureFreshAuthSession();
 
-      if (duplicate) {
-        console.warn(`Idempotency: Reusing existing visit ${duplicate.id} instead of creating duplicate.`);
-        await updateDoc(duplicate.ref, {
-          ...visit,
-          updatedAt: Timestamp.now()
-        });
-        return duplicate.id;
-      }
-    } catch (checkErr) {
-      console.warn('Idempotency check warning in addVisit:', checkErr);
+    const patientRef = doc(db, 'patients', patientId);
+    const vlResultSafe =
+      visit.vlResult !== undefined && visit.vlResult !== null && visit.vlResult !== ''
+        ? Number(visit.vlResult)
+        : undefined;
+    const hasValidVl = vlResultSafe !== undefined && !isNaN(vlResultSafe);
+    const needsTracksLookup =
+      (hasValidVl && vlResultSafe >= 50) || visit.type === 'Counselling';
+
+    // Load all prerequisite documents in parallel for speed and full batch atomicity
+    const [patientSnap, existingVisitsSnap, patientApptsSnap, tracksSnap] = await withTimeout(
+      Promise.all([
+        getDoc(patientRef),
+        getDocs(query(collection(db, path), where('patientId', '==', patientId))).catch((err) => {
+          console.warn('Idempotency check warning in addVisit:', err);
+          return null;
+        }),
+        getDocs(query(collection(db, 'appointments'), where('patientId', '==', patientId))).catch(
+          (err) => {
+            console.warn('Could not query appointments in addVisit:', err);
+            return null;
+          }
+        ),
+        needsTracksLookup
+          ? getDocs(
+              query(
+                collection(db, 'counseling_tracks'),
+                where('patientId', '==', patientId),
+                where('completed', '==', false)
+              )
+            ).catch((err) => {
+              console.warn('Could not query counseling tracks in addVisit:', err);
+              return null;
+            })
+          : Promise.resolve(null),
+      ]),
+      15000,
+      'Preparing visit record'
+    );
+
+    const nowMs = Date.now();
+    const nowTs = Timestamp.now();
+    const cleanVisitData = sanitizeData(visit);
+
+    // Idempotency guard: prevent duplicate visit creations from rapid double-clicks
+    const duplicate = existingVisitsSnap?.docs.find((d) => {
+      const data = d.data();
+      const sameDate = data.date === visit.date;
+      const sameType = data.type === visit.type;
+      const createdAtMs = data.createdAt?.toMillis ? data.createdAt.toMillis() : null;
+      const isRecent = createdAtMs ? nowMs - createdAtMs < 15000 : false;
+      const sameKey = Boolean(idempotencyKey && data.idempotencyKey === idempotencyKey);
+      return (sameDate && sameType && isRecent) || sameKey;
+    });
+
+    if (duplicate) {
+      console.warn(`Idempotency: Reusing existing visit ${duplicate.id} instead of creating duplicate.`);
+      await withTimeout(
+        updateDoc(duplicate.ref, {
+          ...cleanVisitData,
+          updatedAt: nowTs,
+        }),
+        20000,
+        'Updating visit record'
+      );
+      return duplicate.id;
     }
 
+    const patientData = patientSnap.data();
+    const patientName = patientData ? `${patientData.firstName} ${patientData.lastName}` : patientId;
+
+    // Single atomic Firestore writeBatch for visit, patient summary, appointment clearance,
+    // counseling track updates, and newly scheduled follow-up appointments.
     const batch = writeBatch(db);
-    const newDocRef = doc(collection(db, path));
-    const patientRef = doc(db, 'patients', patientId);
-    
-    batch.set(newDocRef, { 
-      ...visit, 
-      patientId, 
+    const newVisitRef = doc(collection(db, path));
+
+    batch.set(newVisitRef, {
+      ...cleanVisitData,
+      patientId,
       idempotencyKey: idempotencyKey || null,
-      createdAt: Timestamp.now() 
+      createdAt: nowTs,
     });
-    
-    const patientUpdate: any = {
+
+    const patientUpdate: Record<string, any> = {
       lastVisitDate: visit.date,
       nextAppointmentDate: visit.nextAppointmentDate || null,
-      updatedAt: Timestamp.now(),
+      updatedAt: nowTs,
     };
-    
-    const vlResultSafe = visit.vlResult !== undefined && visit.vlResult !== null && visit.vlResult !== '' 
-      ? Number(visit.vlResult) 
-      : undefined;
-    
-    if (vlResultSafe !== undefined && !isNaN(vlResultSafe)) {
+
+    if (hasValidVl) {
       patientUpdate.vlSuppressed = vlResultSafe < 50;
       patientUpdate.lastVlDate = visit.date;
       patientUpdate.lastVlResult = vlResultSafe;
@@ -679,116 +829,120 @@ export async function addVisit(patientId: string, visit: any, idempotencyKey?: s
       patientUpdate.lastVlResult = null;
       patientUpdate.viralLoadResult = null;
     }
-    
+
     if (visit.nextCounselingDate) {
       patientUpdate.nextCounselingDate = visit.nextCounselingDate;
     }
 
     batch.update(patientRef, patientUpdate);
 
-    // Automatically clear/complete any pending appointments for this client upon recording a visit
-    try {
-      const apptsQuery = query(
-        collection(db, 'appointments'),
-        where('patientId', '==', patientId),
-        where('status', '==', 'Pending')
-      );
-      const apptsSnapshot = await getDocs(apptsQuery);
-      apptsSnapshot.forEach((apptDoc) => {
-        batch.update(apptDoc.ref, {
-          status: 'Completed',
-          attendedVisitId: newDocRef.id,
-          attendedDate: visit.date,
-          updatedAt: Timestamp.now()
-        });
+    // Auto-complete existing Pending appointments unless they already match a future follow-up date being scheduled
+    const existingAppts = patientApptsSnap?.docs || [];
+    let reusedClinicAppt = false;
+    let reusedCounselingAppt = false;
+
+    for (const apptDoc of existingAppts) {
+      const apptData = apptDoc.data();
+      if (apptData.status !== 'Pending') continue;
+
+      if (
+        visit.nextAppointmentDate &&
+        apptData.date === visit.nextAppointmentDate &&
+        apptData.type === 'Clinic Visit' &&
+        apptData.date > visit.date
+      ) {
+        reusedClinicAppt = true;
+        continue;
+      }
+
+      if (
+        visit.nextCounselingDate &&
+        apptData.date === visit.nextCounselingDate &&
+        apptData.type === 'Counseling' &&
+        apptData.date > visit.date
+      ) {
+        reusedCounselingAppt = true;
+        continue;
+      }
+
+      batch.update(apptDoc.ref, {
+        status: 'Completed',
+        attendedVisitId: newVisitRef.id,
+        attendedDate: visit.date,
+        updatedAt: nowTs,
       });
-    } catch (apptErr) {
-      console.warn('Could not query appointments to auto-complete in addVisit:', apptErr);
     }
-    
-    // Atomically commit visit write, patient update, and appointment clearance
-    await batch.commit();
 
-    const patientDoc = await getDoc(patientRef);
-    const patientData = patientDoc.data();
-    const patientName = patientData ? `${patientData.firstName} ${patientData.lastName}` : patientId;
-
-    await logActivity('Visit Recorded', `New ${visit.type} visit recorded for ${patientName}.`, 'Visit');
-
-    if (vlResultSafe !== undefined && vlResultSafe >= 50) {
-      if (patientData) {
-        const tracksQuery = query(
-          collection(db, 'counseling_tracks'), 
-          where('patientId', '==', patientId),
-          where('completed', '==', false)
-        );
-        const tracksSnapshot = await getDocs(tracksQuery);
-        
-        if (tracksSnapshot.empty) {
-          await addCounselingTrack({
-            patientId,
-            patientName: `${patientData.firstName} ${patientData.lastName}`,
-            clinicNumber: patientData.clinicNumber,
-            startDate: visit.date,
-            vlResult: vlResultSafe,
-            session1: { status: 'Pending' },
-            session2: { status: 'Pending' },
-            session3: { status: 'Pending' },
-            completed: false,
-            nextCounselingDate: visit.nextCounselingDate || null,
-          });
-        } else {
-          const trackId = tracksSnapshot.docs[0].id;
-          await updateCounselingTrack(trackId, {
-            vlResult: vlResultSafe,
-            nextCounselingDate: visit.nextCounselingDate || null,
-          });
-        }
-      }
-    } else if (visit.type === 'Counselling') {
-      const tracksQuery = query(
-        collection(db, 'counseling_tracks'), 
-        where('patientId', '==', patientId),
-        where('completed', '==', false)
-      );
-      const tracksSnapshot = await getDocs(tracksQuery);
-      if (!tracksSnapshot.empty) {
-        const trackId = tracksSnapshot.docs[0].id;
-        await updateCounselingTrack(trackId, {
+    // Counseling track updates (inside the same atomic batch)
+    if (hasValidVl && vlResultSafe >= 50 && patientData && tracksSnap) {
+      if (tracksSnap.empty) {
+        const newTrackRef = doc(collection(db, 'counseling_tracks'));
+        batch.set(newTrackRef, {
+          patientId,
+          patientName,
+          clinicNumber: patientData.clinicNumber,
+          startDate: visit.date,
+          vlResult: vlResultSafe,
+          session1: { status: 'Pending' },
+          session2: { status: 'Pending' },
+          session3: { status: 'Pending' },
+          completed: false,
           nextCounselingDate: visit.nextCounselingDate || null,
+          createdAt: nowTs,
+        });
+      } else {
+        batch.update(tracksSnap.docs[0].ref, {
+          vlResult: vlResultSafe,
+          nextCounselingDate: visit.nextCounselingDate || null,
+          updatedAt: nowTs,
         });
       }
+    } else if (visit.type === 'Counselling' && tracksSnap && !tracksSnap.empty) {
+      batch.update(tracksSnap.docs[0].ref, {
+        nextCounselingDate: visit.nextCounselingDate || null,
+        updatedAt: nowTs,
+      });
     }
 
-    if (visit.nextAppointmentDate) {
-      if (patientData) {
-        await addAppointment({
-          patientId,
-          patientName: `${patientData.firstName} ${patientData.lastName}`,
-          clinicNumber: patientData.clinicNumber,
-          phone: patientData.phone || '',
-          date: visit.nextAppointmentDate,
-          type: 'Clinic Visit',
-          status: 'Pending'
-        });
-      }
+    // Next scheduled Clinic Visit appointment (inside the same atomic batch)
+    if (visit.nextAppointmentDate && patientData && !reusedClinicAppt) {
+      const nextApptRef = doc(collection(db, 'appointments'));
+      batch.set(nextApptRef, {
+        patientId,
+        patientName,
+        clinicNumber: patientData.clinicNumber,
+        phone: patientData.phone || '',
+        date: visit.nextAppointmentDate,
+        type: 'Clinic Visit',
+        status: 'Pending',
+        idempotencyKey: null,
+        createdAt: nowTs,
+      });
     }
 
-    if (visit.nextCounselingDate) {
-      if (patientData) {
-        await addAppointment({
-          patientId,
-          patientName: `${patientData.firstName} ${patientData.lastName}`,
-          clinicNumber: patientData.clinicNumber,
-          phone: patientData.phone || '',
-          date: visit.nextCounselingDate,
-          type: 'Counseling',
-          status: 'Pending'
-        });
-      }
+    // Next scheduled Counseling appointment (inside the same atomic batch)
+    if (visit.nextCounselingDate && patientData && !reusedCounselingAppt) {
+      const nextCounselingApptRef = doc(collection(db, 'appointments'));
+      batch.set(nextCounselingApptRef, {
+        patientId,
+        patientName,
+        clinicNumber: patientData.clinicNumber,
+        phone: patientData.phone || '',
+        date: visit.nextCounselingDate,
+        type: 'Counseling',
+        status: 'Pending',
+        idempotencyKey: null,
+        createdAt: nowTs,
+      });
     }
 
-    return newDocRef.id;
+    // Commit everything atomically in one network round-trip
+    await withTimeout(batch.commit(), 20000, 'Saving clinic visit');
+
+    // Non-blocking activity log so audit writes cannot delay or fail visit submission
+    void logActivity('Visit Recorded', `New ${visit.type} visit recorded for ${patientName}.`, 'Visit');
+
+    return newVisitRef.id;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
   }

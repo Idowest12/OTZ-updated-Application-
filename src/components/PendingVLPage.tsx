@@ -2,8 +2,8 @@ import { useState } from 'react';
 import { Button } from './ui/Button';
 import { Card } from './ui/Card';
 import { Patient } from '../types';
-import { updatePatientVL } from '../services/firestoreService';
-import { Activity, CheckCircle2, ArrowLeft, Search, Calendar, User, Check, ExternalLink } from 'lucide-react';
+import { updatePatientVL, extractReadableFirestoreError } from '../services/firestoreService';
+import { Activity, CheckCircle2, ArrowLeft, Search, Calendar, User, Check, ExternalLink, AlertCircle, Loader2 } from 'lucide-react';
 import { formatDate } from '../utils';
 
 interface PendingVLPageProps {
@@ -16,10 +16,21 @@ interface PendingVLPageProps {
 export function PendingVLPage({ patients, onBack, onViewPatient, onPatientUpdated }: PendingVLPageProps) {
   const [loadingId, setLoadingId] = useState<string | null>(null);
   const [successIds, setSuccessIds] = useState<Record<string, boolean>>({});
+  const [rowErrors, setRowErrors] = useState<Record<string, string>>({});
   const [searchQuery, setSearchQuery] = useState('');
   const [vlInputs, setVlInputs] = useState<Record<string, { result: string; date: string }>>({});
 
+  const clearRowError = (patientId: string) => {
+    setRowErrors(prev => {
+      if (!prev[patientId]) return prev;
+      const next = { ...prev };
+      delete next[patientId];
+      return next;
+    });
+  };
+
   const handleInputChange = (patientId: string, field: 'result' | 'date', value: string) => {
+    clearRowError(patientId);
     setVlInputs(prev => ({
       ...prev,
       [patientId]: {
@@ -33,25 +44,34 @@ export function PendingVLPage({ patients, onBack, onViewPatient, onPatientUpdate
   const handleSave = async (patient: Patient) => {
     if (loadingId === patient.id) return; // Prevent double click
     const input = vlInputs[patient.id];
-    if (!input || !input.result || !input.date) {
-      alert('Please enter both Viral Load result and date.');
+    const effectiveDate = input?.date || new Date().toISOString().split('T')[0];
+
+    if (!input || input.result === '' || !effectiveDate) {
+      setRowErrors(prev => ({
+        ...prev,
+        [patient.id]: 'Please enter both a Viral Load result and test date.',
+      }));
       return;
     }
 
     const vlResult = parseInt(input.result, 10);
     if (isNaN(vlResult) || vlResult < 0) {
-      alert('Please enter a valid positive number for Viral Load.');
+      setRowErrors(prev => ({
+        ...prev,
+        [patient.id]: 'Please enter a valid non-negative number for Viral Load.',
+      }));
       return;
     }
 
+    clearRowError(patient.id);
     setLoadingId(patient.id);
     try {
-      await updatePatientVL(patient.id, vlResult, input.date);
+      await updatePatientVL(patient.id, vlResult, effectiveDate);
       setSuccessIds(prev => ({ ...prev, [patient.id]: true }));
       
-      // Proactively notify parent so App.tsx immediately updates patients state and re-fetches
+      // Proactively notify parent so App.tsx immediately updates patients state and syncs
       if (onPatientUpdated) {
-        onPatientUpdated(patient.id, vlResult, input.date);
+        onPatientUpdated(patient.id, vlResult, effectiveDate);
       }
 
       // Remove from inputs after successful save
@@ -68,7 +88,11 @@ export function PendingVLPage({ patients, onBack, onViewPatient, onPatientUpdate
         });
       }, 3000);
     } catch (error) {
-      alert('Failed to update Viral Load. Please try again.');
+      const reason = extractReadableFirestoreError(
+        error,
+        'Failed to update Viral Load. Please try again.'
+      );
+      setRowErrors(prev => ({ ...prev, [patient.id]: reason }));
     } finally {
       setLoadingId(null);
     }
@@ -243,12 +267,15 @@ export function PendingVLPage({ patients, onBack, onViewPatient, onPatientUpdate
                       <Button
                         onClick={() => handleSave(patient)}
                         disabled={isLoading || !currentInput.result}
-                        className={`w-full sm:w-auto shrink-0 gap-1.5 transition-all ${
+                        className={`w-full sm:w-auto shrink-0 gap-1.5 whitespace-nowrap transition-all ${
                           isSaved ? 'bg-emerald-600 hover:bg-emerald-700 text-white' : ''
                         }`}
                       >
                         {isLoading ? (
-                          'Saving...'
+                          <>
+                            <Loader2 className="h-4 w-4 animate-spin" />
+                            Saving...
+                          </>
                         ) : isSaved ? (
                           <>
                             <Check className="h-4 w-4" />
@@ -261,6 +288,16 @@ export function PendingVLPage({ patients, onBack, onViewPatient, onPatientUpdate
                     </div>
                   </div>
                 </div>
+
+                {rowErrors[patient.id] && (
+                  <div
+                    role="alert"
+                    className="mt-3 flex items-start gap-2 rounded-xl border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/40 px-3.5 py-2.5 text-xs font-medium text-rose-700 dark:text-rose-300"
+                  >
+                    <AlertCircle className="h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400 mt-0.5" />
+                    <span>{rowErrors[patient.id]}</span>
+                  </div>
+                )}
               </Card>
             );
           })}

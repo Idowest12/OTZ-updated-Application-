@@ -32,7 +32,8 @@ import { motion, AnimatePresence } from 'motion/react';
 import { useAuth } from './contexts/AuthContext';
 import { useSettings } from './contexts/SettingsContext';
 import { Button } from './components/ui/Button';
-import { Activity, Eye, EyeOff, ShieldCheck, UserCheck, Lock } from 'lucide-react';
+import { AuthScreen } from './components/AuthScreen';
+import { Eye, EyeOff, ShieldCheck } from 'lucide-react';
 import { cn, getPatientVlStatus } from './utils';
 import { 
   subscribeToPatients, 
@@ -47,33 +48,13 @@ import {
   updateAppointmentStatus,
   addAppointment,
   subscribeToAllVisits,
-  subscribeToCounselingTracks
+  subscribeToCounselingTracks,
+  extractReadableFirestoreError
 } from './services/firestoreService';
 
 export default function App() {
-  const { 
-    user, 
-    isAdmin,
-    loading, 
-    isAuthenticating, 
-    loginWithGoogle, 
-    loginWithEmail, 
-    signUpWithEmail, 
-    logout 
-  } = useAuth();
+  const { user, isAdmin, loading, logout } = useAuth();
   const { privacyMode, togglePrivacyMode } = useSettings();
-  
-  const [authTab, setAuthTab] = useState<'google' | 'email'>('google');
-  const [email, setEmail] = useState('');
-  const [password, setPassword] = useState('');
-  const [displayName, setDisplayName] = useState('');
-  const [isSignUp, setIsSignUp] = useState(false);
-  const [authError, setAuthError] = useState<string | null>(null);
-  const [isIframe, setIsIframe] = useState(false);
-
-  useEffect(() => {
-    setIsIframe(window.self !== window.top);
-  }, []);
 
   const [currentView, setCurrentView] = useState<View>('dashboard');
   const [previousView, setPreviousView] = useState<View>('patients');
@@ -83,6 +64,8 @@ export default function App() {
   const [isTransferModalOpen, setIsTransferModalOpen] = useState(false);
   const [selectedPatient, setSelectedPatient] = useState<Patient | undefined>();
   const [selectedVisitType, setSelectedVisitType] = useState<string | undefined>();
+  const [isSubmittingVisit, setIsSubmittingVisit] = useState(false);
+  const [visitSubmitError, setVisitSubmitError] = useState<string | null>(null);
   const [patients, setPatients] = useState<Patient[]>([]);
   const [appointments, setAppointments] = useState<any[]>([]);
   const [visits, setVisits] = useState<Visit[]>([]);
@@ -315,8 +298,10 @@ export default function App() {
     // Immediately close modal in UI for instantaneous feedback
     if (modalName === 'patient' || !modalName) setIsPatientModalOpen(false);
     if (modalName === 'visit' || !modalName) {
+      if (isSubmittingVisit) return;
       setIsVisitModalOpen(false);
       setSelectedVisitType(undefined);
+      setVisitSubmitError(null);
     }
     if (modalName === 'appointment' || !modalName) setIsAppointmentModalOpen(false);
     if (modalName === 'transfer' || !modalName) setIsTransferModalOpen(false);
@@ -360,26 +345,7 @@ export default function App() {
     const latestPatient = patients.find(p => p.id === patient.id) || patient;
     setSelectedPatient(latestPatient);
     setSelectedVisitType(type);
-
-    // Automatically clear that the client has visited when opening visit:
-    // Any pending appointment for this client is marked Completed so clinician
-    // doesn't need to manually click to check it out later!
-    const patientId = latestPatient.id;
-    const clinicNum = latestPatient.clinicNumber;
-    const pendingAppts = appointments.filter(a => 
-      (a.patientId === patientId || (clinicNum && a.clinicNumber === clinicNum)) && a.status === 'Pending'
-    );
-    if (pendingAppts.length > 0) {
-      setAppointments(prev => prev.map(a => 
-        (a.patientId === patientId || (clinicNum && a.clinicNumber === clinicNum)) && a.status === 'Pending'
-          ? { ...a, status: 'Completed' }
-          : a
-      ));
-      pendingAppts.forEach(a => {
-        updateAppointmentStatus(a.id, 'Completed').catch(console.error);
-      });
-    }
-
+    setVisitSubmitError(null);
     openModal('visit', latestPatient);
   };
 
@@ -518,15 +484,21 @@ export default function App() {
       return;
     }
     inFlightVisitSubmissions.current.add(patientId);
+    setIsSubmittingVisit(true);
+    setVisitSubmitError(null);
+
+    // Snapshot previous state so we can roll back cleanly if the atomic Firestore batch fails
+    const previousPatients = patients;
+    const previousAppointments = appointments;
 
     try {
       const rawVl = data.vlResult as any;
-      const vlResultSafe = rawVl !== undefined && rawVl !== null && rawVl !== '' 
-        ? Number(rawVl) 
+      const vlResultSafe = rawVl !== undefined && rawVl !== null && rawVl !== ''
+        ? Number(rawVl)
         : undefined;
       const hasVlResult = vlResultSafe !== undefined && !isNaN(vlResultSafe);
 
-      // 1. Immediately and optimistically update patients state so pending VL status and dashboard update right away
+      // 1. Optimistically update patients & pending appointments
       setPatients(prevPatients => prevPatients.map(p => {
         if (p.id !== patientId) return p;
         const updated = {
@@ -549,41 +521,56 @@ export default function App() {
         return updated;
       }));
 
-      // Optimistically complete all pending appointments for this patient so the calendar clears immediately
       const patientClinicNum = selectedPatient?.clinicNumber;
-      setAppointments(prevAppts => prevAppts.map(a => 
+      setAppointments(prevAppts => prevAppts.map(a =>
         (a.patientId === patientId || (patientClinicNum && a.clinicNumber === patientClinicNum)) && a.status === 'Pending'
           ? { ...a, status: 'Completed' }
           : a
       ));
 
-      // 2. Commit to Firestore (with atomic batch & service-level idempotency)
-      await addVisit(patientId, data);
+      // 2. Commit visit, patient update, appointment clearance, counseling & follow-up atomically via Firestore writeBatch
+      const idempotencyKey = `${patientId}-${data.date || ''}-${data.type || ''}-${Date.now()}`;
+      await addVisit(patientId, data, idempotencyKey);
 
-      // 3. Immediately re-fetch fresh patients & visits from Firestore
-      try {
-        const [freshPatients, freshVisits] = await Promise.all([
-          getPatients(),
-          getAllVisits()
-        ]);
-        if (freshPatients && freshPatients.length > 0) {
-          setPatients(freshPatients);
-          setSelectedPatient(prev => {
-            if (!prev) return undefined;
-            return freshPatients.find(p => p.id === prev.id) || prev;
-          });
-        }
-        if (freshVisits && freshVisits.length > 0) {
-          setVisits(freshVisits);
-        }
-      } catch (refetchErr) {
-        console.warn('Could not re-fetch after visit submit:', refetchErr);
+      // 3. Close modal immediately once atomic batch succeeds, then sync fresh collections in the background
+      setIsSubmittingVisit(false);
+      setIsVisitModalOpen(false);
+      setSelectedVisitType(undefined);
+      setVisitSubmitError(null);
+      if (window.history.state?.modal === 'visit') {
+        try {
+          window.history.back();
+        } catch {}
       }
 
-      closeModal('visit');
+      Promise.all([getPatients(), getAllVisits()])
+        .then(([freshPatients, freshVisits]) => {
+          if (freshPatients && freshPatients.length > 0) {
+            setPatients(freshPatients);
+            setSelectedPatient(prev => {
+              if (!prev) return undefined;
+              return freshPatients.find(p => p.id === prev.id) || prev;
+            });
+          }
+          if (freshVisits && freshVisits.length > 0) {
+            setVisits(freshVisits);
+          }
+        })
+        .catch((refetchErr) => {
+          console.warn('Background re-fetch warning after visit submit:', refetchErr);
+        });
     } catch (error) {
       console.error('Error saving visit:', error);
-      alert('Failed to save visit record. Please try again.');
+      // Roll back optimistic state so UI stays strictly consistent with Firestore
+      setPatients(previousPatients);
+      setAppointments(previousAppointments);
+      const readableError = extractReadableFirestoreError(
+        error,
+        'Failed to save visit record. Please check your connection and try again.'
+      );
+      setVisitSubmitError(readableError);
+      setIsSubmittingVisit(false);
+      throw new Error(readableError);
     } finally {
       inFlightVisitSubmissions.current.delete(patientId);
     }
@@ -747,228 +734,17 @@ export default function App() {
 
   if (loading) {
     return (
-      <div className="flex h-screen items-center justify-center bg-slate-50">
+      <div className="flex min-h-[100dvh] items-center justify-center bg-[#0e0e0e] md:bg-[#1e1f20]">
         <div className="flex flex-col items-center gap-4">
-          <div className="h-12 w-12 animate-spin rounded-full border-4 border-indigo-600 border-t-transparent" />
-          <p className="text-sm font-medium text-slate-500">Loading OTZ Clinic System...</p>
+          <div className="h-10 w-10 animate-spin rounded-full border-4 border-[#8ab4f8] border-t-transparent" />
+          <p className="text-sm font-medium text-[#c4c7c5]">Loading OTZ Clinic System...</p>
         </div>
       </div>
     );
   }
 
   if (!user) {
-    return (
-      <div className="flex min-h-screen items-center justify-center bg-slate-50 p-4">
-        <div className="w-full max-w-md space-y-6 rounded-2xl bg-white p-8 shadow-xl border border-slate-100">
-          <div className="flex flex-col items-center text-center">
-            <div className="mb-4 flex h-16 w-16 items-center justify-center rounded-2xl bg-indigo-600 text-white shadow-lg shadow-indigo-100">
-              <Activity className="h-10 w-10 animate-pulse" />
-            </div>
-            <h1 className="text-2xl font-bold tracking-tight text-slate-900">
-              OTZ CLUB
-            </h1>
-            <p className="mt-2 text-sm text-slate-500">
-              Adolescent & Youth One-Stop Clinic Registry
-            </p>
-          </div>
-
-          {/* Authentication tabs */}
-          <div className="flex rounded-xl bg-slate-100 p-1">
-            <button
-              onClick={() => {
-                setAuthTab('google');
-                setAuthError(null);
-              }}
-              className={`w-full py-2.5 text-sm font-semibold rounded-lg transition-all duration-200 ${
-                authTab === 'google'
-                  ? 'bg-white text-slate-900 shadow-sm'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Google Sign-In
-            </button>
-            <button
-              onClick={() => {
-                setAuthTab('email');
-                setAuthError(null);
-              }}
-              className={`w-full py-2.5 text-sm font-semibold rounded-lg transition-all duration-200 ${
-                authTab === 'email'
-                  ? 'bg-white text-slate-900 shadow-sm'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Email & Password
-            </button>
-          </div>
-
-          {authError && (
-            <div className="rounded-xl bg-red-50 p-4 text-xs font-semibold text-red-600 border border-red-100">
-              {authError}
-            </div>
-          )}
-
-          {authTab === 'google' ? (
-            <div className="space-y-4">
-              <p className="text-xs text-slate-500 text-center leading-relaxed">
-                Seamless sign-in with your Google account.
-              </p>
-              
-              <Button
-                type="button"
-                disabled={isAuthenticating}
-                onClick={async () => {
-                  try {
-                    setAuthError(null);
-                    await loginWithGoogle();
-                  } catch (err: any) {
-                    const msg = err.message || '';
-                    if (msg.includes('popup-blocked')) {
-                      setAuthError('Popup blocked by your browser. Please enable popups, use the Email option, or open in a new tab.');
-                    } else if (msg.includes('cancelled-popup-request')) {
-                      setAuthError('Sign-in cancelled or popup was closed. Please try again.');
-                    } else {
-                      setAuthError(err.message || 'Google authentication failed.');
-                    }
-                  }
-                }}
-                className="w-full py-6 text-base flex items-center justify-center gap-3 bg-white border border-slate-200 hover:border-slate-300 text-slate-700 hover:bg-slate-50 font-semibold rounded-xl shadow-sm transition duration-150 disabled:opacity-50"
-                size="lg"
-              >
-                <svg className="h-5 w-5" viewBox="0 0 24 24">
-                  <path
-                    fill="#4285F4"
-                    d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
-                  />
-                  <path
-                    fill="#34A853"
-                    d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
-                  />
-                  <path
-                    fill="#FBBC05"
-                    d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z"
-                  />
-                  <path
-                    fill="#EA4335"
-                    d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"
-                  />
-                </svg>
-                {isAuthenticating ? 'Signing In...' : 'Sign In with Google'}
-              </Button>
-
-              {isIframe && (
-                <div className="rounded-xl bg-indigo-50 border border-indigo-100 p-4 space-y-2">
-                  <p className="text-xs font-semibold text-indigo-900 flex items-center gap-1.5">
-                    💡 Running inside preview frame
-                  </p>
-                  <p className="text-xs text-indigo-700 leading-relaxed">
-                    Google Sign-In requires popups, which are often blocked in preview iframes. If nothing opens, we recommend opening the app in a new tab:
-                  </p>
-                  <Button
-                    type="button"
-                    onClick={() => window.open(window.location.href, '_blank')}
-                    className="w-full bg-indigo-600 hover:bg-indigo-700 text-white py-2.5 text-xs font-semibold rounded-lg shadow-sm"
-                  >
-                    Open in New Tab ↗
-                  </Button>
-                </div>
-              )}
-            </div>
-          ) : (
-            <form
-              onSubmit={async (e) => {
-                e.preventDefault();
-                setAuthError(null);
-                try {
-                  if (isSignUp) {
-                    if (!displayName.trim()) {
-                      setAuthError('Display name is required for registration.');
-                      return;
-                    }
-                    await signUpWithEmail(email, password, displayName);
-                  } else {
-                    await loginWithEmail(email, password);
-                  }
-                } catch (err: any) {
-                  setAuthError(err.message || 'Authentication failed. Please check credentials.');
-                }
-              }}
-              className="space-y-4"
-            >
-              {isSignUp && (
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1">Full Name</label>
-                  <input
-                    type="text"
-                    required
-                    value={displayName}
-                    onChange={(e) => setDisplayName(e.target.value)}
-                    placeholder="e.g. John Doe"
-                    className="block w-full rounded-xl border border-slate-200 px-4 py-3 text-sm placeholder-slate-400 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-100 transition"
-                  />
-                </div>
-              )}
-
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1">Email Address</label>
-                <input
-                  type="email"
-                  required
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  placeholder="name@otzclinic.com"
-                  className="block w-full rounded-xl border border-slate-200 px-4 py-3 text-sm placeholder-slate-400 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-100 transition"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1">Password</label>
-                <input
-                  type="password"
-                  required
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="••••••••"
-                  className="block w-full rounded-xl border border-slate-200 px-4 py-3 text-sm placeholder-slate-400 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-100 transition"
-                />
-              </div>
-
-              <Button
-                type="submit"
-                disabled={isAuthenticating}
-                className="w-full py-3.5 text-base font-semibold rounded-xl shadow-md transition duration-150 disabled:opacity-50"
-              >
-                {isAuthenticating ? 'Processing...' : isSignUp ? 'Create Account' : 'Sign In'}
-              </Button>
-
-              <div className="flex flex-col items-center gap-3 pt-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setIsSignUp(!isSignUp);
-                    setAuthError(null);
-                  }}
-                  className="text-xs font-bold text-indigo-600 hover:text-indigo-800 transition"
-                >
-                  {isSignUp ? 'Already have an account? Sign In' : "Don't have an account? Create one"}
-                </button>
-
-                {!isSignUp && (
-                  <div className="text-[11px] text-slate-500 text-center leading-relaxed max-w-[280px]">
-                    💡 Default credentials: <br />
-                    <span className="font-semibold text-slate-700">admin@otzclinic.com</span> with password <span className="font-semibold text-slate-700">admin123456</span>
-                  </div>
-                )}
-              </div>
-            </form>
-          )}
-
-          <div className="text-center text-xs text-slate-400 border-t border-slate-100 pt-4">
-            Authorized clinic staff & youth administrators only.
-          </div>
-        </div>
-      </div>
-    );
+    return <AuthScreen />;
   }
 
   return (
@@ -1083,6 +859,8 @@ export default function App() {
             initialType={selectedVisitType}
             onSubmit={handleVisitSubmit}
             onCancel={() => closeModal('visit')}
+            isSubmitting={isSubmittingVisit}
+            submitError={visitSubmitError}
           />
         )}
       </Modal>

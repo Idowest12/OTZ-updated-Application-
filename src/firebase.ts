@@ -23,12 +23,12 @@ const databaseId = import.meta.env.VITE_FIREBASE_DATABASE_ID || "ai-studio-281f1
 // Initialize Firebase App
 const app = !getApps().length ? initializeApp(firebaseConfig) : getApp();
 
-// Initialize Firestore with long-polling and multi-tab persistent cache.
-// experimentalForceLongPolling avoids WebChannel streaming/WebSocket timeouts in iframe environments
+// Initialize Firestore with auto-detected long-polling and multi-tab persistent cache.
+// experimentalAutoDetectLongPolling uses fast streaming when available and falls back cleanly in restricted networks/iframes.
 let dbInstance;
 try {
   dbInstance = initializeFirestore(app, {
-    experimentalForceLongPolling: true,
+    experimentalAutoDetectLongPolling: true,
     localCache: persistentLocalCache({
       tabManager: persistentMultipleTabManager()
     })
