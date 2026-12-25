@@ -18,7 +18,12 @@ import {
   ArrowRightLeft,
   UserMinus,
   Heart,
-  UserCheck
+  UserCheck,
+  Phone,
+  Clock,
+  TestTube,
+  ArrowRight,
+  Plus,
 } from 'lucide-react';
 import {
   BarChart,
@@ -32,9 +37,10 @@ import {
   Pie,
   Cell,
 } from 'recharts';
-import { format, subMonths, isValid, parseISO } from 'date-fns';
+import { format, subMonths, isValid, parseISO, differenceInCalendarDays } from 'date-fns';
 import { Patient, Visit, CounselingTrack } from '@/src/types';
 import { cn, getPatientVlStatus, calculateVlMetrics } from '@/src/utils';
+import { useSettings } from '@/src/contexts/SettingsContext';
 
 const getVisitMonthKey = (dateStr?: string): string | null => {
   if (!dateStr || typeof dateStr !== 'string') return null;
@@ -71,13 +77,28 @@ interface DashboardProps {
   tracks?: CounselingTrack[];
   onNavigate?: (view: any) => void;
   onSelectPatient?: (patient: Patient) => void;
+  onOpenCallList?: () => void;
+  onRegisterPatient?: () => void;
+  onRecordVisit?: (patient: Patient) => void;
 }
 
-export function Dashboard({ patients, appointments, visits, tracks = [], onNavigate, onSelectPatient }: DashboardProps) {
+export function Dashboard({
+  patients,
+  appointments,
+  visits,
+  tracks = [],
+  onNavigate,
+  onSelectPatient,
+  onOpenCallList,
+  onRegisterPatient,
+  onRecordVisit,
+}: DashboardProps) {
+  const { maskText } = useSettings();
   const [listModalOpen, setListModalOpen] = useState(false);
   const [listModalTitle, setListModalTitle] = useState('');
   const [listModalPatients, setListModalPatients] = useState<Patient[]>([]);
   const [visitRange, setVisitRange] = useState<'6m' | '12m'>('6m');
+  const [actionTab, setActionTab] = useState<'appointments' | 'vl' | 'counseling'>('appointments');
 
   const openPatientList = (title: string, filteredPatients: Patient[]) => {
     setListModalTitle(title);
@@ -119,6 +140,37 @@ export function Dashboard({ patients, appointments, visits, tracks = [], onNavig
   // Accurately calculate viral load metrics for active cohort
   const vlMetrics = calculateVlMetrics(activePatientsList);
   const pendingVlPatients = activePatientsList.filter(p => getPatientVlStatus(p) === 'Pending');
+
+  const todayStr = format(new Date(), 'yyyy-MM-dd');
+  const activeCounselingTracks = tracks.filter(t => !t.completed);
+
+  // Action queue: overdue & due-today pending appointments (plus marked Missed without newer visit)
+  const urgentAppointments = appointments
+    .filter((a) => {
+      if (!a.date) return false;
+      if (a.status === 'Pending' && a.date <= todayStr) return true;
+      if (a.status === 'Missed') {
+        const patient = patients.find((p) => p.id === a.patientId);
+        if (patient?.ltfuStatus && patient.ltfuStatus !== 'Active') return false;
+        if (patient?.lastVisitDate && patient.lastVisitDate >= a.date) return false;
+        return true;
+      }
+      return false;
+    })
+    .map((a) => {
+      const parsed = parseISO(a.date);
+      const daysOverdue = isValid(parsed)
+        ? Math.max(0, differenceInCalendarDays(new Date(), parsed))
+        : 0;
+      const patient = patients.find(
+        (p) => p.id === a.patientId || (a.clinicNumber && p.clinicNumber === a.clinicNumber)
+      );
+      return { appointment: a, daysOverdue, patient };
+    })
+    .sort((a, b) => b.daysOverdue - a.daysOverdue);
+
+  const overdueCount = urgentAppointments.filter((u) => u.daysOverdue > 0).length;
+  const dueTodayCount = urgentAppointments.filter((u) => u.daysOverdue === 0).length;
 
   // Filter visits strictly by the visit `date` field (not database `createdAt`)
   const now = new Date();
@@ -237,7 +289,9 @@ export function Dashboard({ patients, appointments, visits, tracks = [], onNavig
       icon: Calendar,
       color: 'text-amber-600 dark:text-amber-400',
       bg: 'bg-amber-50 dark:bg-amber-900/20',
-      trend: 'Pending appointments',
+      trend: overdueCount > 0 ? `${overdueCount} overdue • ${dueTodayCount} today` : 'Pending appointments',
+      clickable: true,
+      onClick: () => (onNavigate ? onNavigate('appointments') : undefined),
     },
     {
       label: 'High VL Counseling',
@@ -246,6 +300,8 @@ export function Dashboard({ patients, appointments, visits, tracks = [], onNavig
       color: 'text-rose-600 dark:text-rose-400',
       bg: 'bg-rose-50 dark:bg-rose-900/20',
       trend: 'Require counseling',
+      clickable: true,
+      onClick: () => (onNavigate ? onNavigate('viral-load') : undefined),
     },
   ];
 
@@ -322,6 +378,302 @@ export function Dashboard({ patients, appointments, visits, tracks = [], onNavig
           );
         })}
       </div>
+
+      {/* Clickable Daily Action Queue */}
+      <Card>
+        <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between border-b border-slate-100 dark:border-slate-800 pb-4 mb-4">
+          <div>
+            <h3 className="font-semibold text-slate-900 dark:text-white">Daily Action Queue</h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Priority follow-ups requiring clinic staff attention today.
+            </p>
+          </div>
+          <div className="flex items-center gap-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 p-1 flex-wrap">
+            <button
+              type="button"
+              onClick={() => setActionTab('appointments')}
+              className={cn(
+                'flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all cursor-pointer whitespace-nowrap',
+                actionTab === 'appointments'
+                  ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              )}
+            >
+              <Phone className="h-3.5 w-3.5 text-rose-500" />
+              <span>Missed &amp; Due Today</span>
+              <span className="rounded-full bg-rose-100 dark:bg-rose-900/50 px-1.5 py-0.5 text-[10px] font-bold text-rose-700 dark:text-rose-300">
+                {urgentAppointments.length}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActionTab('vl')}
+              className={cn(
+                'flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all cursor-pointer whitespace-nowrap',
+                actionTab === 'vl'
+                  ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              )}
+            >
+              <TestTube className="h-3.5 w-3.5 text-indigo-500" />
+              <span>Pending VL</span>
+              <span className="rounded-full bg-indigo-100 dark:bg-indigo-900/50 px-1.5 py-0.5 text-[10px] font-bold text-indigo-700 dark:text-indigo-300">
+                {pendingVlPatients.length}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActionTab('counseling')}
+              className={cn(
+                'flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all cursor-pointer whitespace-nowrap',
+                actionTab === 'counseling'
+                  ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              )}
+            >
+              <AlertCircle className="h-3.5 w-3.5 text-amber-500" />
+              <span>High VL Counseling</span>
+              <span className="rounded-full bg-amber-100 dark:bg-amber-900/50 px-1.5 py-0.5 text-[10px] font-bold text-amber-700 dark:text-amber-300">
+                {activeCounselingTracks.length}
+              </span>
+            </button>
+          </div>
+        </div>
+
+        {actionTab === 'appointments' && (
+          <div className="space-y-3">
+            {urgentAppointments.length === 0 ? (
+              <div className="flex items-center justify-between rounded-xl bg-emerald-50/70 dark:bg-emerald-950/20 border border-emerald-200/70 dark:border-emerald-900/40 px-4 py-3.5">
+                <div className="flex items-center gap-2.5 text-sm font-medium text-emerald-800 dark:text-emerald-300">
+                  <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                  <span>No missed or due-today appointments in the queue.</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => (onOpenCallList ? onOpenCallList() : onNavigate?.('appointments'))}
+                  className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer whitespace-nowrap"
+                >
+                  Open Call List &rarr;
+                </button>
+              </div>
+            ) : (
+              <>
+                <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {urgentAppointments.slice(0, 5).map(({ appointment, daysOverdue, patient }) => (
+                    <div
+                      key={appointment.id}
+                      className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 py-3 first:pt-0 last:pb-0"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <span
+                          className={cn(
+                            'inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-bold whitespace-nowrap',
+                            daysOverdue >= 29
+                              ? 'bg-rose-100 text-rose-700 dark:bg-rose-900/40 dark:text-rose-300'
+                              : daysOverdue > 0
+                              ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300'
+                              : 'bg-indigo-100 text-indigo-700 dark:bg-indigo-900/40 dark:text-indigo-300'
+                          )}
+                        >
+                          <Clock className="h-3 w-3" />
+                          {daysOverdue > 0 ? `${daysOverdue}d overdue` : 'Due today'}
+                        </span>
+                        <div className="min-w-0">
+                          <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                            {maskText(appointment.patientName, 'name')}
+                            <span className="ml-2 font-mono text-xs font-medium text-slate-400">
+                              {maskText(appointment.clinicNumber, 'id')}
+                            </span>
+                          </p>
+                          <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                            Scheduled: {appointment.date}
+                            {(appointment.phone || patient?.phone) &&
+                              ` • ${maskText(appointment.phone || patient?.phone || '', 'phone')}`}
+                            {appointment.lastOutreachOutcome &&
+                              ` • Last call: ${appointment.lastOutreachOutcome}`}
+                          </p>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {patient && onRecordVisit && (
+                          <button
+                            type="button"
+                            onClick={() => onRecordVisit(patient)}
+                            className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 px-3 py-1.5 text-xs font-semibold text-white transition-colors cursor-pointer whitespace-nowrap"
+                          >
+                            <Plus className="h-3.5 w-3.5" />
+                            Record Visit
+                          </button>
+                        )}
+                        {patient && onSelectPatient && (
+                          <button
+                            type="button"
+                            onClick={() => onSelectPatient(patient)}
+                            className="rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap"
+                          >
+                            View
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                <div className="flex items-center justify-between pt-3 border-t border-slate-100 dark:border-slate-800">
+                  <span className="text-xs text-slate-500 dark:text-slate-400">
+                    Showing {Math.min(5, urgentAppointments.length)} of {urgentAppointments.length} follow-ups
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => (onOpenCallList ? onOpenCallList() : onNavigate?.('appointments'))}
+                    className="inline-flex items-center gap-1 text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                  >
+                    <span>Open Missed &amp; Defaulter Call List</span>
+                    <ArrowRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
+        {actionTab === 'vl' && (
+          <div className="space-y-3">
+            {pendingVlPatients.length === 0 ? (
+              <div className="flex items-center gap-2.5 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/20 border border-emerald-200/70 dark:border-emerald-900/40 px-4 py-3.5 text-sm font-medium text-emerald-800 dark:text-emerald-300">
+                <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                <span>All active clients have Viral Load results recorded.</span>
+              </div>
+            ) : (
+              <>
+                <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {pendingVlPatients.slice(0, 5).map((patient) => (
+                    <div
+                      key={patient.id}
+                      className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 py-3 first:pt-0 last:pb-0"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                          {maskText(`${patient.firstName} ${patient.lastName}`, 'name')}
+                          <span className="ml-2 font-mono text-xs font-medium text-slate-400">
+                            {maskText(patient.clinicNumber, 'id')}
+                          </span>
+                        </p>
+                        <p className="text-xs text-slate-500 dark:text-slate-400">
+                          Last visit: {patient.lastVisitDate || 'Not recorded'} • Age {patient.age}y ({patient.gender})
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => onNavigate?.('pending-vl')}
+                          className="rounded-lg bg-indigo-50 dark:bg-indigo-900/30 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 px-3 py-1.5 text-xs font-semibold text-indigo-700 dark:text-indigo-300 transition-colors cursor-pointer whitespace-nowrap"
+                        >
+                          Enter VL Result
+                        </button>
+                        {onSelectPatient && (
+                          <button
+                            type="button"
+                            onClick={() => onSelectPatient(patient)}
+                            className="rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap"
+                          >
+                            View
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                <div className="flex items-center justify-between pt-3 border-t border-slate-100 dark:border-slate-800">
+                  <span className="text-xs text-slate-500 dark:text-slate-400">
+                    {pendingVlPatients.length} active client{pendingVlPatients.length === 1 ? '' : 's'} awaiting VL entry
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onNavigate?.('pending-vl')}
+                    className="inline-flex items-center gap-1 text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                  >
+                    <span>Open Batch VL Entry</span>
+                    <ArrowRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
+        {actionTab === 'counseling' && (
+          <div className="space-y-3">
+            {activeCounselingTracks.length === 0 ? (
+              <div className="flex items-center gap-2.5 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/20 border border-emerald-200/70 dark:border-emerald-900/40 px-4 py-3.5 text-sm font-medium text-emerald-800 dark:text-emerald-300">
+                <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                <span>No pending High VL EAC counseling tracks.</span>
+              </div>
+            ) : (
+              <>
+                <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {activeCounselingTracks.slice(0, 5).map((track) => {
+                    const completedSessions =
+                      (track.session1?.status === 'Completed' ? 1 : 0) +
+                      (track.session2?.status === 'Completed' ? 1 : 0) +
+                      (track.session3?.status === 'Completed' ? 1 : 0);
+                    const matchedPatient = patients.find((p) => p.id === track.patientId);
+                    return (
+                      <div
+                        key={track.id || track.patientId}
+                        className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 py-3 first:pt-0 last:pb-0"
+                      >
+                        <div className="min-w-0">
+                          <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                            {maskText(track.patientName, 'name')}
+                            <span className="ml-2 font-mono text-xs font-medium text-slate-400">
+                              {maskText(track.clinicNumber, 'id')}
+                            </span>
+                          </p>
+                          <p className="text-xs text-slate-500 dark:text-slate-400">
+                            VL: <strong className="text-rose-600 dark:text-rose-400">{track.vlResult} c/mL</strong> • Sessions completed: {completedSessions}/3
+                            {track.nextCounselingDate ? ` • Next: ${track.nextCounselingDate}` : ''}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => onNavigate?.('viral-load')}
+                            className="rounded-lg bg-amber-50 dark:bg-amber-900/30 hover:bg-amber-100 dark:hover:bg-amber-900/50 px-3 py-1.5 text-xs font-semibold text-amber-800 dark:text-amber-300 transition-colors cursor-pointer whitespace-nowrap"
+                          >
+                            Update EAC
+                          </button>
+                          {matchedPatient && onSelectPatient && (
+                            <button
+                              type="button"
+                              onClick={() => onSelectPatient(matchedPatient)}
+                              className="rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap"
+                            >
+                              View
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+                <div className="flex items-center justify-between pt-3 border-t border-slate-100 dark:border-slate-800">
+                  <span className="text-xs text-slate-500 dark:text-slate-400">
+                    {activeCounselingTracks.length} active High VL counseling track{activeCounselingTracks.length === 1 ? '' : 's'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onNavigate?.('viral-load')}
+                    className="inline-flex items-center gap-1 text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                  >
+                    <span>Open Viral Load &amp; Counseling</span>
+                    <ArrowRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        )}
+      </Card>
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         <Card>
@@ -539,8 +891,12 @@ export function Dashboard({ patients, appointments, visits, tracks = [], onNavig
         <Card className="lg:col-span-2">
           <div className="mb-6 flex items-center justify-between">
             <h3 className="font-semibold text-slate-900 dark:text-white">Recent Activity</h3>
-            <button className="text-xs font-medium text-indigo-600 hover:text-indigo-700">
-              View All
+            <button
+              type="button"
+              onClick={() => onNavigate?.('reports')}
+              className="text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:text-indigo-700 hover:underline cursor-pointer"
+            >
+              View Reports
             </button>
           </div>
           <div className="space-y-6">
@@ -551,13 +907,23 @@ export function Dashboard({ patients, appointments, visits, tracks = [], onNavig
                 const displayFullDate = parsedDate && isValid(parsedDate) ? format(parsedDate, 'MMM d, yyyy') : (visit.date || 'N/A');
                 const displayShortDate = parsedDate && isValid(parsedDate) ? format(parsedDate, 'MMM d') : (visit.date || 'N/A');
                 return (
-                  <div key={visit.id} className="flex items-start gap-4">
+                  <div
+                    key={visit.id}
+                    onClick={() => (patient && onSelectPatient ? onSelectPatient(patient) : undefined)}
+                    className={cn(
+                      'flex items-start gap-4 rounded-xl p-2 -mx-2 transition-colors',
+                      patient && onSelectPatient && 'cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                    )}
+                  >
                     <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-slate-50 dark:bg-slate-800">
                       <CheckCircle2 className="h-5 w-5 text-emerald-500" />
                     </div>
                     <div className="flex-1 space-y-1">
                       <p className="text-sm font-medium text-slate-900 dark:text-white">
-                        Visit recorded for patient <span className="text-indigo-600 dark:text-indigo-400">{patient ? `${patient.firstName} ${patient.lastName}` : 'Unknown'}</span>
+                        Visit recorded for patient{' '}
+                        <span className="text-indigo-600 dark:text-indigo-400">
+                          {patient ? maskText(`${patient.firstName} ${patient.lastName}`, 'name') : 'Unknown'}
+                        </span>
                       </p>
                       <p className="text-xs text-slate-500 dark:text-slate-400">{visit.type} • {displayFullDate}</p>
                     </div>
@@ -578,7 +944,11 @@ export function Dashboard({ patients, appointments, visits, tracks = [], onNavig
             <h3 className="font-semibold text-slate-900 dark:text-white">Quick Actions</h3>
           </div>
           <div className="grid grid-cols-1 gap-3">
-            <button className="flex items-center gap-3 rounded-xl border border-slate-100 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 p-4 text-left transition-colors hover:bg-slate-100 dark:hover:bg-slate-800">
+            <button
+              type="button"
+              onClick={() => (onRegisterPatient ? onRegisterPatient() : onNavigate?.('patients'))}
+              className="flex items-center gap-3 rounded-xl border border-slate-100 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 p-4 text-left transition-colors hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+            >
               <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-white dark:bg-slate-900 shadow-sm">
                 <Users className="h-5 w-5 text-indigo-600" />
               </div>
@@ -587,22 +957,43 @@ export function Dashboard({ patients, appointments, visits, tracks = [], onNavig
                 <p className="text-xs text-slate-500 dark:text-slate-400">Add a new client to the system</p>
               </div>
             </button>
-            <button className="flex items-center gap-3 rounded-xl border border-slate-100 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 p-4 text-left transition-colors hover:bg-slate-100 dark:hover:bg-slate-800">
+            <button
+              type="button"
+              onClick={() => onNavigate?.('pending-vl')}
+              className="flex items-center gap-3 rounded-xl border border-slate-100 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 p-4 text-left transition-colors hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+            >
               <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-white dark:bg-slate-900 shadow-sm">
-                <Activity className="h-5 w-5 text-emerald-600" />
+                <TestTube className="h-5 w-5 text-emerald-600" />
               </div>
               <div>
-                <p className="text-sm font-semibold text-slate-900 dark:text-white">Record Visit</p>
-                <p className="text-xs text-slate-500 dark:text-slate-400">Log a clinic visit or drug pickup</p>
+                <p className="text-sm font-semibold text-slate-900 dark:text-white">Batch Enter Viral Loads</p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">Save multiple pending VL results at once</p>
               </div>
             </button>
-            <button className="flex items-center gap-3 rounded-xl border border-slate-100 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 p-4 text-left transition-colors hover:bg-slate-100 dark:hover:bg-slate-800">
+            <button
+              type="button"
+              onClick={() => (onOpenCallList ? onOpenCallList() : onNavigate?.('appointments'))}
+              className="flex items-center gap-3 rounded-xl border border-slate-100 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 p-4 text-left transition-colors hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-white dark:bg-slate-900 shadow-sm">
+                <Phone className="h-5 w-5 text-rose-600" />
+              </div>
+              <div>
+                <p className="text-sm font-semibold text-slate-900 dark:text-white">Defaulter Call List</p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">Follow up missed appointments &amp; log calls</p>
+              </div>
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate?.('reports')}
+              className="flex items-center gap-3 rounded-xl border border-slate-100 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 p-4 text-left transition-colors hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+            >
               <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-white dark:bg-slate-900 shadow-sm">
                 <FileText className="h-5 w-5 text-amber-600" />
               </div>
               <div>
-                <p className="text-sm font-semibold text-slate-900 dark:text-white">Generate Report</p>
-                <p className="text-xs text-slate-500 dark:text-slate-400">Export monthly clinic statistics</p>
+                <p className="text-sm font-semibold text-slate-900 dark:text-white">Generate Monthly Report</p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">Export Excel or custom date range CSV</p>
               </div>
             </button>
           </div>

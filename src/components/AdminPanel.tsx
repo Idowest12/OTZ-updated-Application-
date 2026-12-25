@@ -24,6 +24,7 @@ import {
 } from '../services/firestoreService';
 import { UserProfile } from '../types';
 import { formatDate } from '../utils';
+import { useToast } from '../contexts/ToastContext';
 import { 
   Shield, 
   History, 
@@ -47,6 +48,7 @@ import { useAuth } from '../contexts/AuthContext';
 
 export function AdminPanel() {
   const { isAdmin } = useAuth();
+  const toast = useToast();
   const [logs, setLogs] = useState<ActivityLog[]>([]);
   const [auditLogs, setAuditLogs] = useState<any[]>([]);
   const [activeTab, setActiveTab] = useState<'activity' | 'audit'>('activity');
@@ -145,10 +147,10 @@ export function AdminPanel() {
     setIsCleaning(true);
     try {
       const deletedCount = await cleanupOldLogs(30);
-      alert(`Successfully cleaned up ${deletedCount} logs older than 30 days.`);
+      toast.success(`Successfully cleaned up ${deletedCount} logs older than 30 days.`);
       setIsCleanupModalOpen(false);
     } catch (error) {
-      alert('Failed to cleanup logs. Please try again.');
+      toast.error('Failed to cleanup logs. Please try again.');
     } finally {
       setIsCleaning(false);
     }
@@ -158,10 +160,10 @@ export function AdminPanel() {
     setIsClearingLogs(true);
     try {
       const deletedCount = await clearAllActivityLogs();
-      alert(`Successfully cleared ${deletedCount} activity logs.`);
+      toast.success(`Successfully cleared ${deletedCount} activity logs.`);
       setIsClearLogsModalOpen(false);
     } catch (error) {
-      alert('Failed to clear logs. Please try again.');
+      toast.error('Failed to clear logs. Please try again.');
     } finally {
       setIsClearingLogs(false);
     }
@@ -171,10 +173,10 @@ export function AdminPanel() {
     setIsClearingVisits(true);
     try {
       const count = await clearAllVisits();
-      alert(`Successfully cleared ${count} visit records.`);
+      toast.success(`Successfully cleared ${count} visit records.`);
       setIsClearVisitsModalOpen(false);
     } catch (error) {
-      alert('Failed to clear visits. Please try again.');
+      toast.error('Failed to clear visits. Please try again.');
     } finally {
       setIsClearingVisits(false);
     }
@@ -184,10 +186,10 @@ export function AdminPanel() {
     setIsClearingCounseling(true);
     try {
       const count = await clearAllCounseling();
-      alert(`Successfully cleared ${count} counseling records.`);
+      toast.success(`Successfully cleared ${count} counseling records.`);
       setIsClearCounselingModalOpen(false);
     } catch (error) {
-      alert('Failed to clear counseling records. Please try again.');
+      toast.error('Failed to clear counseling records. Please try again.');
     } finally {
       setIsClearingCounseling(false);
     }
@@ -197,10 +199,10 @@ export function AdminPanel() {
     setIsClearingAppointments(true);
     try {
       const count = await clearAllAppointments();
-      alert(`Successfully cleared ${count} appointment records.`);
+      toast.success(`Successfully cleared ${count} appointment records.`);
       setIsClearAppointmentsModalOpen(false);
     } catch (error) {
-      alert('Failed to clear appointments. Please try again.');
+      toast.error('Failed to clear appointments. Please try again.');
     } finally {
       setIsClearingAppointments(false);
     }
@@ -210,10 +212,10 @@ export function AdminPanel() {
     setIsGraduating(true);
     try {
       const count = await graduatePatientsOver25();
-      alert(`Successfully graduated ${count} patients over the age of 25.`);
+      toast.success(`Successfully graduated ${count} patients over the age of 25.`);
       setIsGraduateModalOpen(false);
     } catch (error) {
-      alert('Failed to graduate patients. Please try again.');
+      toast.error('Failed to graduate patients. Please try again.');
     } finally {
       setIsGraduating(false);
     }
@@ -281,10 +283,10 @@ export function AdminPanel() {
       document.body.appendChild(downloadAnchor);
       downloadAnchor.click();
       downloadAnchor.remove();
-      alert('Database snapshot exported successfully as JSON!');
+      toast.success('Database snapshot exported successfully as JSON.');
     } catch (error) {
       console.error(error);
-      alert('Failed to backup database. See console for details.');
+      toast.error('Failed to backup database. See console for details.');
     } finally {
       setIsBackingUp(false);
     }

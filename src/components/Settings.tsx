@@ -20,9 +20,11 @@ import {
 } from 'lucide-react';
 import { cn } from '../utils';
 import { Button } from './ui/Button';
+import { useToast } from '../contexts/ToastContext';
 
 export function Settings() {
   const { theme, fontSize, setTheme, setFontSize } = useSettings();
+  const toast = useToast();
   const [isExporting, setIsExporting] = useState(false);
   const [isImporting, setIsImporting] = useState(false);
 
@@ -66,9 +68,10 @@ export function Settings() {
       a.click();
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
+      toast.success('Backup JSON exported successfully.');
     } catch (error: any) {
       console.error(error);
-      alert('Error exporting data: ' + (error?.message || 'Unknown error'));
+      toast.error('Error exporting data: ' + (error?.message || 'Unknown error'));
     } finally {
       setIsExporting(false);
     }
@@ -123,11 +126,11 @@ export function Settings() {
         throw new Error(errorMsg);
       }
 
-      alert('Data imported successfully! The dashboard will reflect changes shortly.');
-      window.location.reload();
+      toast.success('Data imported successfully! Refreshing clinic workspace...');
+      setTimeout(() => window.location.reload(), 900);
     } catch (error: any) {
       console.error('Import error:', error);
-      alert('Error importing data: ' + error.message);
+      toast.error('Error importing data: ' + error.message);
     } finally {
       setIsImporting(false);
       e.target.value = '';

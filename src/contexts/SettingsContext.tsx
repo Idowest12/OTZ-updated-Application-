@@ -3,10 +3,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
+import { maskName, maskPhone, maskId } from '../utils';
 
 type Theme = 'light' | 'dark';
 type FontSize = 'small' | 'medium' | 'large';
+type MaskKind = 'name' | 'phone' | 'id';
 
 interface SettingsContextType {
   theme: Theme;
@@ -15,6 +17,7 @@ interface SettingsContextType {
   setTheme: (theme: Theme) => void;
   setFontSize: (size: FontSize) => void;
   togglePrivacyMode: () => void;
+  maskText: (value: string | undefined, kind?: MaskKind) => string;
 }
 
 const SettingsContext = createContext<SettingsContextType | undefined>(undefined);
@@ -42,6 +45,15 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
       return next;
     });
   };
+
+  const maskText = useCallback(
+    (value: string | undefined, kind: MaskKind = 'name') => {
+      if (kind === 'phone') return maskPhone(value, privacyMode);
+      if (kind === 'id') return maskId(value, privacyMode);
+      return maskName(value, privacyMode);
+    },
+    [privacyMode]
+  );
 
   useEffect(() => {
     localStorage.setItem('otz-theme', theme);
@@ -78,6 +90,7 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
         setTheme,
         setFontSize,
         togglePrivacyMode,
+        maskText,
       }}
     >
       <div className={theme === 'dark' ? 'dark' : ''}>

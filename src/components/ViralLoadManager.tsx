@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import { updateCounselingTrack } from '../services/firestoreService';
 import { Modal } from './ui/Modal';
+import { useToast } from '../contexts/ToastContext';
 
 interface ViralLoadManagerProps {
   patients: Patient[];
@@ -31,6 +32,7 @@ interface ViralLoadManagerProps {
 }
 
 export function ViralLoadManager({ patients, tracks, onRecordVl }: ViralLoadManagerProps) {
+  const toast = useToast();
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<'All' | 'Pending' | 'Completed'>('Pending');
   const [isPatientSelectOpen, setIsPatientSelectOpen] = useState(false);
@@ -290,9 +292,9 @@ export function ViralLoadManager({ patients, tracks, onRecordVl }: ViralLoadMana
                 onClick={() => {
                   const pending = tracks.filter(t => !t.completed && t.session1.status === 'Pending');
                   if (pending.length > 0) {
-                    alert(`Sending reminders to ${pending.length} clients...`);
+                    toast.info(`Queued counseling reminders for ${pending.length} pending clients.`);
                   } else {
-                    alert('No pending reminders to send.');
+                    toast.warning('No pending counseling reminders to send.');
                   }
                 }}
               >

@@ -41,6 +41,11 @@ export interface Patient {
   baselineVlDate?: string;
   isBaselineNil?: boolean;
 
+  // Follow-up & defaulter outreach tracking
+  lastOutreachDate?: string;
+  lastOutreachOutcome?: string;
+  lastOutreachNotes?: string;
+
   createdAt?: any; // Firestore Timestamp
   updatedAt?: any;
 }
@@ -66,6 +71,9 @@ export interface Appointment {
   date: string;
   type?: 'Clinic Visit' | 'Counseling';
   status: 'Pending' | 'Completed' | 'Missed';
+  lastOutreachDate?: string;
+  lastOutreachOutcome?: string;
+  lastOutreachNotes?: string;
 }
 
 export interface CounselingSession {

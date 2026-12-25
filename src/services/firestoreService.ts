@@ -356,6 +356,212 @@ export async function updatePatientVL(patientId: string, vlResult: number, vlDat
   }
 }
 
+export interface BatchVLEntry {
+  patientId: string;
+  vlResult: number;
+  vlDate: string;
+}
+
+export async function batchUpdatePatientVL(entries: BatchVLEntry[]): Promise<number> {
+  const path = 'patients';
+  if (entries.length === 0) return 0;
+
+  try {
+    await ensureFreshAuthSession();
+
+    const nowTs = Timestamp.now();
+
+    // Fetch patient docs, visits, and active counseling tracks for each entry in parallel
+    const prepared = await withTimeout(
+      Promise.all(
+        entries.map(async (entry) => {
+          const patientRef = doc(db, path, entry.patientId);
+          const visitsQuery = query(
+            collection(db, 'visits'),
+            where('patientId', '==', entry.patientId)
+          );
+          const tracksQuery =
+            entry.vlResult >= 50
+              ? query(
+                  collection(db, 'counseling_tracks'),
+                  where('patientId', '==', entry.patientId),
+                  where('completed', '==', false)
+                )
+              : null;
+
+          const [patientSnap, visitsSnap, tracksSnap] = await Promise.all([
+            getDoc(patientRef),
+            getDocs(visitsQuery).catch(() => null),
+            tracksQuery ? getDocs(tracksQuery).catch(() => null) : Promise.resolve(null),
+          ]);
+
+          return {
+            entry,
+            patientRef,
+            patientData: patientSnap.data(),
+            visitsSnap,
+            tracksSnap,
+          };
+        })
+      ),
+      20000,
+      `Preparing batch of ${entries.length} Viral Load entries`
+    );
+
+    // Commit in atomic chunks (each entry performs at most 3 writes; 120 entries = 360 ops < 500 limit)
+    const CHUNK_SIZE = 120;
+    for (let i = 0; i < prepared.length; i += CHUNK_SIZE) {
+      const chunk = prepared.slice(i, i + CHUNK_SIZE);
+      const batch = writeBatch(db);
+
+      for (const item of chunk) {
+        const { entry, patientRef, patientData, visitsSnap, tracksSnap } = item;
+        const vlSuppressed = entry.vlResult < 50;
+
+        batch.update(patientRef, {
+          lastVlResult: entry.vlResult,
+          viralLoadResult: entry.vlResult,
+          lastVlDate: entry.vlDate,
+          vlSuppressed,
+          updatedAt: nowTs,
+        });
+
+        if (visitsSnap) {
+          const existingVisit = visitsSnap.docs.find((d) => {
+            const v = d.data();
+            return v.date === entry.vlDate || v.vlResult === undefined || v.vlResult === null;
+          });
+          if (existingVisit) {
+            batch.update(existingVisit.ref, {
+              vlResult: entry.vlResult,
+              updatedAt: nowTs,
+            });
+          } else {
+            const newVisitRef = doc(collection(db, 'visits'));
+            batch.set(newVisitRef, {
+              patientId: entry.patientId,
+              date: entry.vlDate,
+              type: 'Drug Pickup & VL Test',
+              vlResult: entry.vlResult,
+              notes: `Viral Load Result: ${entry.vlResult} c/mL (Batch VL Entry)`,
+              createdAt: nowTs,
+            });
+          }
+        }
+
+        if (entry.vlResult >= 50 && patientData && tracksSnap) {
+          if (tracksSnap.empty) {
+            const newTrackRef = doc(collection(db, 'counseling_tracks'));
+            batch.set(newTrackRef, {
+              patientId: entry.patientId,
+              patientName: `${patientData.firstName} ${patientData.lastName}`,
+              clinicNumber: patientData.clinicNumber,
+              startDate: entry.vlDate,
+              vlResult: entry.vlResult,
+              session1: { status: 'Pending' },
+              session2: { status: 'Pending' },
+              session3: { status: 'Pending' },
+              completed: false,
+              nextCounselingDate: null,
+              createdAt: nowTs,
+            });
+          } else {
+            batch.update(tracksSnap.docs[0].ref, {
+              vlResult: entry.vlResult,
+              updatedAt: nowTs,
+            });
+          }
+        }
+      }
+
+      await withTimeout(batch.commit(), 25000, `Saving ${chunk.length} Viral Load results`);
+    }
+
+    void logActivity(
+      'Batch Viral Load Updated',
+      `Batch updated Viral Load results for ${entries.length} client${entries.length === 1 ? '' : 's'}.`,
+      'Patient'
+    );
+
+    return entries.length;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function logOutreachCall(params: {
+  patientId: string;
+  patientName: string;
+  appointmentId?: string;
+  outcome: string;
+  notes?: string;
+  rescheduleDate?: string;
+  clinicNumber?: string;
+  phone?: string;
+}) {
+  const path = 'patients';
+  try {
+    await ensureFreshAuthSession();
+
+    const nowTs = Timestamp.now();
+    const todayIso = new Date().toISOString().split('T')[0];
+    const batch = writeBatch(db);
+
+    if (params.patientId) {
+      const patientRef = doc(db, 'patients', params.patientId);
+      const patientPatch: Record<string, any> = {
+        lastOutreachDate: todayIso,
+        lastOutreachOutcome: params.outcome,
+        lastOutreachNotes: params.notes?.trim() || '',
+        updatedAt: nowTs,
+      };
+      if (params.rescheduleDate) {
+        patientPatch.nextAppointmentDate = params.rescheduleDate;
+      }
+      batch.update(patientRef, patientPatch);
+    }
+
+    if (params.appointmentId) {
+      const apptRef = doc(db, 'appointments', params.appointmentId);
+      const apptPatch: Record<string, any> = {
+        lastOutreachDate: todayIso,
+        lastOutreachOutcome: params.outcome,
+        lastOutreachNotes: params.notes?.trim() || '',
+        updatedAt: nowTs,
+      };
+      if (params.rescheduleDate) {
+        apptPatch.status = 'Missed';
+      }
+      batch.update(apptRef, apptPatch);
+    }
+
+    if (params.rescheduleDate && params.patientId) {
+      const newApptRef = doc(collection(db, 'appointments'));
+      batch.set(newApptRef, {
+        patientId: params.patientId,
+        patientName: params.patientName,
+        clinicNumber: params.clinicNumber || '',
+        phone: params.phone || '',
+        date: params.rescheduleDate,
+        type: 'Clinic Visit',
+        status: 'Pending',
+        idempotencyKey: null,
+        createdAt: nowTs,
+      });
+    }
+
+    await withTimeout(batch.commit(), 20000, 'Saving follow-up call outcome');
+
+    void logActivity(
+      'Defaulter Outreach Logged',
+      `Follow-up call for ${params.patientName}: ${params.outcome}${params.rescheduleDate ? ` (Rescheduled to ${params.rescheduleDate})` : ''}${params.notes?.trim() ? ` — ${params.notes.trim()}` : ''}`,
+      'Patient'
+    );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
 export async function graduatePatientsOver25() {
   const path = 'patients';
   try {

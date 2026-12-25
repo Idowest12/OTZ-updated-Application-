@@ -31,6 +31,7 @@ import { Patient, Visit, CounselingTrack, Appointment } from './types';
 import { motion, AnimatePresence } from 'motion/react';
 import { useAuth } from './contexts/AuthContext';
 import { useSettings } from './contexts/SettingsContext';
+import { useToast } from './contexts/ToastContext';
 import { Button } from './components/ui/Button';
 import { AuthScreen } from './components/AuthScreen';
 import { Eye, EyeOff, ShieldCheck } from 'lucide-react';
@@ -49,15 +50,18 @@ import {
   addAppointment,
   subscribeToAllVisits,
   subscribeToCounselingTracks,
-  extractReadableFirestoreError
+  extractReadableFirestoreError,
+  BatchVLEntry
 } from './services/firestoreService';
 
 export default function App() {
   const { user, isAdmin, loading, logout } = useAuth();
   const { privacyMode, togglePrivacyMode } = useSettings();
+  const toast = useToast();
 
   const [currentView, setCurrentView] = useState<View>('dashboard');
   const [previousView, setPreviousView] = useState<View>('patients');
+  const [appointmentsInitialTab, setAppointmentsInitialTab] = useState<'schedule' | 'call-list'>('schedule');
   const [isPatientModalOpen, setIsPatientModalOpen] = useState(false);
   const [isVisitModalOpen, setIsVisitModalOpen] = useState(false);
   const [isAppointmentModalOpen, setIsAppointmentModalOpen] = useState(false);
@@ -250,6 +254,9 @@ export default function App() {
     options?: { replace?: boolean; modal?: 'patient' | 'visit' | 'appointment' | 'transfer' | null; fromView?: View }
   ) => {
     const prev = options?.fromView ?? (view !== currentView ? currentView : previousView);
+    if (view === 'appointments' && currentView !== 'appointments') {
+      setAppointmentsInitialTab('schedule');
+    }
     setPreviousView(prev);
     setCurrentView(view);
     if (patient) {
@@ -284,6 +291,25 @@ export default function App() {
       console.warn('History API state push warning:', e);
     }
   }, [currentView, previousView, selectedPatient]);
+
+  const handleOpenCallList = useCallback(() => {
+    setAppointmentsInitialTab('call-list');
+    setPreviousView(currentView);
+    setCurrentView('appointments');
+    setSelectedPatient(undefined);
+    setIsPatientModalOpen(false);
+    setIsVisitModalOpen(false);
+    setIsAppointmentModalOpen(false);
+    setIsTransferModalOpen(false);
+    setSelectedVisitType(undefined);
+    try {
+      window.history.pushState({
+        view: 'appointments',
+        previousView: currentView,
+        modal: null
+      }, '', '#appointments');
+    } catch {}
+  }, [currentView]);
 
   const openModal = (modal: 'patient' | 'visit' | 'appointment' | 'transfer', patient?: Patient) => {
     if (patient) setSelectedPatient(patient);
@@ -380,11 +406,13 @@ export default function App() {
         notes: `Client transferred out to ${destination}.`
       });
       closeModal('transfer');
+      toast.success(`Transferred ${activeSelectedPatient.firstName} ${activeSelectedPatient.lastName} to ${destination}.`);
       // Re-fetch patients
       const fresh = await getPatients();
       if (fresh.length > 0) setPatients(fresh);
     } catch (error) {
       console.error('Error transferring out patient:', error);
+      toast.error(extractReadableFirestoreError(error, 'Failed to transfer out patient.'));
     }
   };
 
@@ -397,11 +425,13 @@ export default function App() {
           type: 'Reactivation',
           notes: 'Client reactivated and returned to care.'
         });
+        toast.success(`${patient.firstName} ${patient.lastName} reactivated to Active care.`);
         // Re-fetch patients
         const fresh = await getPatients();
         if (fresh.length > 0) setPatients(fresh);
       } catch (error) {
         console.error('Error reactivating patient:', error);
+        toast.error(extractReadableFirestoreError(error, 'Failed to reactivate patient.'));
       }
     }
   };
@@ -410,8 +440,10 @@ export default function App() {
     try {
       await deletePatient(id);
       setPatients(prev => prev.filter(p => p.id !== id));
+      toast.success('Patient record removed.');
     } catch (error) {
       console.error('Error deleting patient:', error);
+      toast.error(extractReadableFirestoreError(error, 'Failed to delete patient record.'));
     }
   };
 
@@ -420,16 +452,19 @@ export default function App() {
     try {
       await bulkAddPatients(patientsData);
       console.log('App: Bulk import completed successfully');
+      toast.success(`Imported ${patientsData.length} client records.`);
       const fresh = await getPatients();
       if (fresh.length > 0) setPatients(fresh);
     } catch (error) {
       console.error('App: Error bulk importing patients:', error);
+      toast.error(extractReadableFirestoreError(error, 'Bulk import failed. Please check the file and try again.'));
       throw error;
     }
   };
 
   const handlePatientSubmit = async (data: Partial<Patient>) => {
     try {
+      const isEdit = Boolean(selectedPatient?.id);
       if (selectedPatient?.id) {
         await updatePatient(selectedPatient.id, data);
         setSelectedPatient(prev => prev ? ({ ...prev, ...data } as Patient) : undefined);
@@ -437,14 +472,15 @@ export default function App() {
         await addPatient(data);
       }
       closeModal('patient');
+      toast.success(isEdit ? 'Client profile updated.' : 'New client registered in OTZ Club.');
       const fresh = await getPatients();
       if (fresh.length > 0) setPatients(fresh);
     } catch (error: any) {
       console.error('Error saving patient:', error);
       if (error?.message?.includes('DUPLICATE_CLINIC_NUMBER')) {
-        alert(error.message.replace('DUPLICATE_CLINIC_NUMBER: ', ''));
+        toast.error(error.message.replace('DUPLICATE_CLINIC_NUMBER: ', ''));
       } else {
-        alert('Failed to save patient record. Please check the details and try again.');
+        toast.error(extractReadableFirestoreError(error, 'Failed to save patient record. Please check the details and try again.'));
       }
     }
   };
@@ -480,6 +516,36 @@ export default function App() {
       }
     } catch (err) {
       console.warn('Re-fetch warning after VL update:', err);
+    }
+  };
+
+  const handleBatchPatientVLUpdate = async (entries: BatchVLEntry[]) => {
+    const entryMap = new Map(entries.map((e) => [e.patientId, e]));
+    setPatients(prevPatients => prevPatients.map(p => {
+      const match = p.id ? entryMap.get(p.id) : undefined;
+      if (!match) return p;
+      return {
+        ...p,
+        lastVlResult: match.vlResult,
+        viralLoadResult: match.vlResult,
+        lastVlDate: match.vlDate,
+        vlSuppressed: match.vlResult < 50,
+      };
+    }));
+
+    try {
+      const [freshPatients, freshVisits] = await Promise.all([
+        getPatients(),
+        getAllVisits()
+      ]);
+      if (freshPatients && freshPatients.length > 0) {
+        setPatients(freshPatients);
+      }
+      if (freshVisits && freshVisits.length > 0) {
+        setVisits(freshVisits);
+      }
+    } catch (err) {
+      console.warn('Background re-fetch warning after batch VL update:', err);
     }
   };
 
@@ -546,6 +612,7 @@ export default function App() {
       setIsVisitModalOpen(false);
       setSelectedVisitType(undefined);
       setVisitSubmitError(null);
+      toast.success(`Saved ${data.type || 'clinic visit'} for ${selectedPatient.firstName} ${selectedPatient.lastName}.`);
       if (window.history.state?.modal === 'visit') {
         try {
           window.history.back();
@@ -617,9 +684,10 @@ export default function App() {
       }).catch(() => {});
 
       closeModal('appointment');
+      toast.success(`Scheduled ${type} for ${selectedPatient.firstName} ${selectedPatient.lastName} on ${date}.`);
     } catch (error) {
       console.error('Error scheduling appointment:', error);
-      alert('Failed to schedule appointment. Please try again.');
+      toast.error(extractReadableFirestoreError(error, 'Failed to schedule appointment. Please try again.'));
     } finally {
       inFlightAppointmentSubmissions.current.delete(lockKey);
     }
@@ -636,6 +704,9 @@ export default function App() {
             tracks={counselingTracks}
             onNavigate={handleNavigate}
             onSelectPatient={(p) => handleViewDetails(p, 'dashboard')}
+            onOpenCallList={handleOpenCallList}
+            onRegisterPatient={handleAddPatient}
+            onRecordVisit={(p) => handleRecordVisit(p)}
           />
         );
       case 'patients':
@@ -681,7 +752,7 @@ export default function App() {
             patient={activeSelectedPatient}
             appointments={appointments.filter(a => a.patientId === activeSelectedPatient.id)}
             onClose={handleGoBack}
-            backLabel={previousView === 'dashboard' ? 'Back to Dashboard' : previousView === 'pending-vl' ? 'Back to Pending VL' : 'Back to Patients'}
+            backLabel={previousView === 'dashboard' ? 'Back to Dashboard' : previousView === 'pending-vl' ? 'Back to Pending VL' : previousView === 'appointments' ? 'Back to Appointments' : 'Back to Patients'}
             onEdit={handleEditPatient}
             onRecordVisit={(p) => handleRecordVisit(p)}
             onScheduleAppointment={(p) => handleScheduleAppointment(p)}
@@ -698,6 +769,7 @@ export default function App() {
             onBack={handleGoBack}
             onViewPatient={(p) => handleViewDetails(p, 'pending-vl')}
             onPatientUpdated={handlePatientVLUpdate}
+            onBatchPatientsUpdated={handleBatchPatientVLUpdate}
           />
         );
       case 'appointments':
@@ -706,9 +778,16 @@ export default function App() {
             appointments={appointments} 
             visits={visits}
             patients={patients}
+            initialTab={appointmentsInitialTab}
+            onSelectPatient={(p) => handleViewDetails(p, 'appointments')}
             onUpdateStatus={async (id, status) => {
-              await updateAppointmentStatus(id, status);
-              setAppointments(prev => prev.map(a => a.id === id ? { ...a, status: status as any } : a));
+              try {
+                await updateAppointmentStatus(id, status);
+                setAppointments(prev => prev.map(a => a.id === id ? { ...a, status: status as any } : a));
+                toast.success(`Appointment marked as ${status}.`);
+              } catch (error) {
+                toast.error(extractReadableFirestoreError(error, 'Failed to update appointment status.'));
+              }
             }}
             onOpenVisit={(patient) => {
               handleRecordVisit(patient);
@@ -724,7 +803,14 @@ export default function App() {
           />
         );
       case 'reports':
-        return <Reports patients={patients} visits={visits} tracks={counselingTracks} />;
+        return (
+          <Reports
+            patients={patients}
+            visits={visits}
+            tracks={counselingTracks}
+            appointments={appointments}
+          />
+        );
       case 'admin':
         return <AdminPanel />;
       case 'settings':
