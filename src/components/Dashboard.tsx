@@ -24,6 +24,7 @@ import {
   TestTube,
   ArrowRight,
   Plus,
+  FlaskConical,
 } from 'lucide-react';
 import {
   BarChart,
@@ -39,7 +40,7 @@ import {
 } from 'recharts';
 import { format, subMonths, isValid, parseISO, differenceInCalendarDays } from 'date-fns';
 import { Patient, Visit, CounselingTrack } from '@/src/types';
-import { cn, getPatientVlStatus, calculateVlMetrics } from '@/src/utils';
+import { cn, getPatientVlStatus, calculateVlMetrics, getPostEacRepeatVlQueue } from '@/src/utils';
 import { useSettings } from '@/src/contexts/SettingsContext';
 
 const getVisitMonthKey = (dateStr?: string): string | null => {
@@ -79,7 +80,7 @@ interface DashboardProps {
   onSelectPatient?: (patient: Patient) => void;
   onOpenCallList?: () => void;
   onRegisterPatient?: () => void;
-  onRecordVisit?: (patient: Patient) => void;
+  onRecordVisit?: (patient: Patient, type?: string) => void;
 }
 
 export function Dashboard({
@@ -98,7 +99,7 @@ export function Dashboard({
   const [listModalTitle, setListModalTitle] = useState('');
   const [listModalPatients, setListModalPatients] = useState<Patient[]>([]);
   const [visitRange, setVisitRange] = useState<'6m' | '12m'>('6m');
-  const [actionTab, setActionTab] = useState<'appointments' | 'vl' | 'counseling'>('appointments');
+  const [actionTab, setActionTab] = useState<'appointments' | 'repeat-vl' | 'vl' | 'counseling'>('appointments');
 
   const openPatientList = (title: string, filteredPatients: Patient[]) => {
     setListModalTitle(title);
@@ -143,6 +144,7 @@ export function Dashboard({
 
   const todayStr = format(new Date(), 'yyyy-MM-dd');
   const activeCounselingTracks = tracks.filter(t => !t.completed);
+  const postEacRepeatVlList = getPostEacRepeatVlQueue(patients, tracks, visits);
 
   // Action queue: overdue & due-today pending appointments (plus marked Missed without newer visit)
   const urgentAppointments = appointments
@@ -407,6 +409,22 @@ export function Dashboard({
             </button>
             <button
               type="button"
+              onClick={() => setActionTab('repeat-vl')}
+              className={cn(
+                'flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all cursor-pointer whitespace-nowrap',
+                actionTab === 'repeat-vl'
+                  ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              )}
+            >
+              <FlaskConical className="h-3.5 w-3.5 text-purple-500" />
+              <span>Repeat VL (Post-EAC)</span>
+              <span className="rounded-full bg-purple-100 dark:bg-purple-900/50 px-1.5 py-0.5 text-[10px] font-bold text-purple-700 dark:text-purple-300">
+                {postEacRepeatVlList.length}
+              </span>
+            </button>
+            <button
+              type="button"
               onClick={() => setActionTab('vl')}
               className={cn(
                 'flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all cursor-pointer whitespace-nowrap',
@@ -528,6 +546,103 @@ export function Dashboard({
                     className="inline-flex items-center gap-1 text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
                   >
                     <span>Open Missed &amp; Defaulter Call List</span>
+                    <ArrowRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
+        {actionTab === 'repeat-vl' && (
+          <div className="space-y-3">
+            {postEacRepeatVlList.length === 0 ? (
+              <div className="flex items-center justify-between rounded-xl bg-emerald-50/70 dark:bg-emerald-950/20 border border-emerald-200/70 dark:border-emerald-900/40 px-4 py-3.5">
+                <div className="flex items-center gap-2.5 text-sm font-medium text-emerald-800 dark:text-emerald-300">
+                  <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                  <span>All clients who finished EAC have had a follow-up Repeat VL recorded.</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onNavigate?.('viral-load')}
+                  className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer whitespace-nowrap"
+                >
+                  Open Viral Load &rarr;
+                </button>
+              </div>
+            ) : (
+              <>
+                <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {postEacRepeatVlList.slice(0, 5).map(({ patient, alert }) => (
+                    <div
+                      key={patient.id}
+                      className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 py-3 first:pt-0 last:pb-0"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <span
+                          className={cn(
+                            'inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-bold whitespace-nowrap',
+                            alert.isOverdue
+                              ? 'bg-rose-100 text-rose-700 dark:bg-rose-900/40 dark:text-rose-300'
+                              : 'bg-purple-100 text-purple-700 dark:bg-purple-900/40 dark:text-purple-300'
+                          )}
+                        >
+                          <FlaskConical className="h-3 w-3" />
+                          {alert.isOverdue
+                            ? `${alert.daysSinceEacCompletion}d overdue`
+                            : alert.daysSinceEacCompletion === 0
+                            ? 'Due today'
+                            : `${alert.daysSinceEacCompletion}d post-EAC`}
+                        </span>
+                        <div className="min-w-0">
+                          <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                            {maskText(`${patient.firstName} ${patient.lastName}`, 'name')}
+                            <span className="ml-2 font-mono text-xs font-medium text-slate-400">
+                              {maskText(patient.clinicNumber, 'id')}
+                            </span>
+                          </p>
+                          <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                            EAC finished: {alert.eacCompletionDate} • Prior VL:{' '}
+                            <strong className="text-rose-600 dark:text-rose-400">
+                              {alert.triggerVlResult.toLocaleString()} c/mL
+                            </strong>
+                          </p>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {onRecordVisit && (
+                          <button
+                            type="button"
+                            onClick={() => onRecordVisit(patient, 'Drug Pickup & VL Test')}
+                            className="inline-flex items-center gap-1 rounded-lg bg-purple-600 hover:bg-purple-700 px-3 py-1.5 text-xs font-semibold text-white transition-colors cursor-pointer whitespace-nowrap"
+                          >
+                            <TestTube className="h-3.5 w-3.5" />
+                            Record Repeat VL
+                          </button>
+                        )}
+                        {onSelectPatient && (
+                          <button
+                            type="button"
+                            onClick={() => onSelectPatient(patient)}
+                            className="rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap"
+                          >
+                            View
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                <div className="flex items-center justify-between pt-3 border-t border-slate-100 dark:border-slate-800">
+                  <span className="text-xs text-slate-500 dark:text-slate-400">
+                    Showing {Math.min(5, postEacRepeatVlList.length)} of {postEacRepeatVlList.length} post-EAC repeat VL due
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onNavigate?.('viral-load')}
+                    className="inline-flex items-center gap-1 text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                  >
+                    <span>Open Viral Load &amp; Counseling</span>
                     <ArrowRight className="h-3.5 w-3.5" />
                   </button>
                 </div>

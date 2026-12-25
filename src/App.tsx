@@ -34,8 +34,9 @@ import { useSettings } from './contexts/SettingsContext';
 import { useToast } from './contexts/ToastContext';
 import { Button } from './components/ui/Button';
 import { AuthScreen } from './components/AuthScreen';
-import { Eye, EyeOff, ShieldCheck } from 'lucide-react';
-import { cn, getPatientVlStatus } from './utils';
+import { GlobalQuickSearch } from './components/GlobalQuickSearch';
+import { Eye, EyeOff, ShieldCheck, Menu } from 'lucide-react';
+import { cn, getPatientVlStatus, getPostEacRepeatVlQueue } from './utils';
 import { 
   subscribeToPatients, 
   getPatients,
@@ -62,6 +63,7 @@ export default function App() {
   const [currentView, setCurrentView] = useState<View>('dashboard');
   const [previousView, setPreviousView] = useState<View>('patients');
   const [appointmentsInitialTab, setAppointmentsInitialTab] = useState<'schedule' | 'call-list'>('schedule');
+  const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [isPatientModalOpen, setIsPatientModalOpen] = useState(false);
   const [isVisitModalOpen, setIsVisitModalOpen] = useState(false);
   const [isAppointmentModalOpen, setIsAppointmentModalOpen] = useState(false);
@@ -93,6 +95,11 @@ export default function App() {
     }
     return selectedPatient;
   }, [patients, selectedPatient]);
+
+  const repeatVlDueCount = useMemo(
+    () => getPostEacRepeatVlQueue(patients, counselingTracks, visits).length,
+    [patients, counselingTracks, visits]
+  );
 
   // Synchronize selectedPatient once activeSelectedPatient has fully resolved from patients
   useEffect(() => {
@@ -706,7 +713,7 @@ export default function App() {
             onSelectPatient={(p) => handleViewDetails(p, 'dashboard')}
             onOpenCallList={handleOpenCallList}
             onRegisterPatient={handleAddPatient}
-            onRecordVisit={(p) => handleRecordVisit(p)}
+            onRecordVisit={handleRecordVisit}
           />
         );
       case 'patients':
@@ -751,10 +758,21 @@ export default function App() {
           <PatientDetails
             patient={activeSelectedPatient}
             appointments={appointments.filter(a => a.patientId === activeSelectedPatient.id)}
+            tracks={counselingTracks}
             onClose={handleGoBack}
-            backLabel={previousView === 'dashboard' ? 'Back to Dashboard' : previousView === 'pending-vl' ? 'Back to Pending VL' : previousView === 'appointments' ? 'Back to Appointments' : 'Back to Patients'}
+            backLabel={
+              previousView === 'dashboard'
+                ? 'Back to Dashboard'
+                : previousView === 'pending-vl'
+                ? 'Back to Pending VL'
+                : previousView === 'appointments'
+                ? 'Back to Appointments'
+                : previousView === 'viral-load'
+                ? 'Back to Viral Load'
+                : 'Back to Patients'
+            }
             onEdit={handleEditPatient}
-            onRecordVisit={(p) => handleRecordVisit(p)}
+            onRecordVisit={handleRecordVisit}
             onScheduleAppointment={(p) => handleScheduleAppointment(p)}
             onTransferOut={handleTransferOut}
             onActivate={handleActivate}
@@ -798,8 +816,10 @@ export default function App() {
         return (
           <ViralLoadManager 
             patients={patients} 
-            tracks={counselingTracks} 
-            onRecordVl={handleRecordVisit} 
+            tracks={counselingTracks}
+            visits={visits}
+            onRecordVl={handleRecordVisit}
+            onSelectPatient={(p) => handleViewDetails(p, 'viral-load')}
           />
         );
       case 'reports':
@@ -849,58 +869,79 @@ export default function App() {
         onViewChange={handleNavigate}
         onLogout={logout}
         appointments={appointments}
+        repeatVlDueCount={repeatVlDueCount}
+        isMobileOpen={isMobileMenuOpen}
+        onCloseMobile={() => setIsMobileMenuOpen(false)}
       />
 
-      <div className="flex flex-1 flex-col overflow-hidden">
+      <div className="flex flex-1 flex-col overflow-hidden min-w-0">
         {/* Top Header Bar */}
-        <header className="flex h-16 shrink-0 items-center justify-between border-b border-slate-200/80 dark:border-slate-800 bg-white/90 dark:bg-slate-900/90 px-8 backdrop-blur-xs">
-          <div className="flex items-center gap-3">
-            <span className="text-sm font-bold tracking-wide uppercase text-slate-500 dark:text-slate-400">
+        <header className="flex h-16 shrink-0 items-center justify-between gap-3 border-b border-slate-200/80 dark:border-slate-800 bg-white/90 dark:bg-slate-900/90 px-4 sm:px-6 lg:px-8 backdrop-blur-xs print:hidden">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setIsMobileMenuOpen(true)}
+              aria-label="Open navigation menu"
+              className="flex lg:hidden h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700 cursor-pointer"
+            >
+              <Menu className="h-5 w-5" />
+            </button>
+            <span className="hidden sm:inline-block text-sm font-bold tracking-wide uppercase text-slate-500 dark:text-slate-400 truncate">
               {currentView === 'patient-details'
-                ? 'Client Dashboard & Clinical History'
+                ? 'Client Profile'
                 : currentView === 'pending-vl'
-                ? 'Pending Viral Load Entries'
+                ? 'Pending Viral Loads'
                 : currentView.replace('-', ' ')}
             </span>
             {isAdmin && (
-              <span className="inline-flex items-center gap-1.5 rounded-full bg-indigo-50 dark:bg-indigo-950/50 px-3 py-1 text-xs font-semibold text-indigo-700 dark:text-indigo-300 border border-indigo-200/60 dark:border-indigo-800/60 shadow-2xs">
+              <span className="hidden xl:inline-flex items-center gap-1.5 rounded-full bg-indigo-50 dark:bg-indigo-950/50 px-3 py-1 text-xs font-semibold text-indigo-700 dark:text-indigo-300 border border-indigo-200/60 dark:border-indigo-800/60 shadow-2xs whitespace-nowrap">
                 <ShieldCheck className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
-                Superuser Mode (Full Access Across Departments)
+                Superuser Mode
               </span>
             )}
           </div>
 
-          <div className="flex items-center gap-4">
+          {/* Global Client Quick Search */}
+          <GlobalQuickSearch
+            patients={patients}
+            tracks={counselingTracks}
+            visits={visits}
+            onSelectPatient={(p) => handleViewDetails(p, currentView)}
+            onRecordVisit={handleRecordVisit}
+          />
+
+          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
             {/* Privacy Mode Toggle */}
             <button
+              type="button"
               onClick={togglePrivacyMode}
               title="Toggle Privacy Mode to mask patient names, phone numbers, and IDs on public screens"
               className={cn(
-                "flex items-center gap-2 rounded-xl px-3.5 py-1.5 text-xs font-semibold transition-all duration-200 border shadow-2xs cursor-pointer",
+                'flex items-center gap-1.5 rounded-xl px-2.5 sm:px-3.5 py-1.5 text-xs font-semibold transition-all duration-200 border shadow-2xs cursor-pointer',
                 privacyMode
-                  ? "bg-amber-500/10 text-amber-700 dark:text-amber-400 border-amber-300 dark:border-amber-800 hover:bg-amber-500/20"
-                  : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-200/70"
+                  ? 'bg-amber-500/10 text-amber-700 dark:text-amber-400 border-amber-300 dark:border-amber-800 hover:bg-amber-500/20'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-200/70'
               )}
             >
               {privacyMode ? (
                 <>
                   <EyeOff className="h-4 w-4 text-amber-600 dark:text-amber-400" />
-                  <span>Privacy Mode: ON (PII Masked)</span>
+                  <span className="hidden md:inline">Privacy: ON</span>
                 </>
               ) : (
                 <>
                   <Eye className="h-4 w-4 text-slate-500 dark:text-slate-400" />
-                  <span>Privacy Mode: OFF</span>
+                  <span className="hidden md:inline">Privacy: OFF</span>
                 </>
               )}
             </button>
 
             {/* User identity info */}
-            <div className="flex items-center gap-2 border-l border-slate-200 dark:border-slate-800 pl-4">
+            <div className="flex items-center gap-2 border-l border-slate-200 dark:border-slate-800 pl-2 sm:pl-3">
               <div className="flex h-8 w-8 items-center justify-center rounded-full bg-indigo-100 dark:bg-indigo-900/40 text-indigo-700 dark:text-indigo-300 font-bold text-xs">
                 {user?.displayName?.charAt(0).toUpperCase() || user?.email?.charAt(0).toUpperCase() || 'U'}
               </div>
-              <div className="hidden md:block text-left">
+              <div className="hidden lg:block text-left">
                 <p className="text-xs font-semibold text-slate-900 dark:text-white leading-tight">
                   {user?.displayName || user?.email?.split('@')[0]}
                 </p>
@@ -912,7 +953,7 @@ export default function App() {
           </div>
         </header>
 
-        <main className="flex-1 overflow-y-auto px-8 py-8">
+        <main className="flex-1 overflow-y-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
           <div className="mx-auto max-w-7xl">
             <AnimatePresence mode="wait">
               <motion.div
